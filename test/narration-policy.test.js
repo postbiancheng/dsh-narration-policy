@@ -642,6 +642,10 @@ describe('long-task silence and follow-up reminders', () => {
 
     handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'time-1'))
     assert.equal(inspectCounter(session).silentSteps, 1)
+    assert.equal(inspectCounter(session).turnStartedAt, now)
+    assert.equal(takeReminder(counterOf(session), config), null)
+
+    now += 90000
     assert.equal(takeReminder(counterOf(session), config), 1)
     assert.equal(inspectCounter(session).reminders, 1)
 
@@ -650,6 +654,89 @@ describe('long-task silence and follow-up reminders', () => {
     assert.equal(takeReminder(counterOf(later), config), null)
     now += 90000
     assert.equal(takeReminder(counterOf(later), config), 1)
+  })
+
+  it('does not count idle time between turns as task silence', () => {
+    writeConfig({
+      reasoningSteps: 4,
+      maxSilentMs: 90000,
+      maxPerTurn: 3,
+      minTurnsBetweenReminders: 1,
+      minReminderIntervalMs: 0,
+    })
+    const session = createSession()
+    const config = getConfig()
+
+    handleSessionEvent(session, assistantEvent(1, textBearing(), 'idle-turn-1'))
+    const visibleAt = inspectCounter(session).lastVisibleTextAt
+    assert.equal(visibleAt, now)
+
+    now += 60 * 60 * 1000
+    handleSessionEvent(session, assistantEvent(2, toolCallOnly(), 'idle-turn-2-step-1'))
+    const afterStep1 = inspectCounter(session)
+    assert.equal(afterStep1.turn, 2)
+    assert.equal(afterStep1.silentSteps, 1)
+    assert.equal(afterStep1.turnStartedAt, now)
+    assert.equal(afterStep1.lastVisibleTextAt, visibleAt)
+    assert.equal(Math.max(afterStep1.turnStartedAt, afterStep1.lastVisibleTextAt), afterStep1.turnStartedAt)
+    assert.equal(takeReminder(counterOf(session), config), null)
+
+    now += 89999
+    assert.equal(takeReminder(counterOf(session), config), null)
+    now += 1
+    assert.equal(takeReminder(counterOf(session), config), 1)
+  })
+
+  it('enforces minReminderIntervalMs globally after visible text', () => {
+    writeConfig({
+      reasoningSteps: 2,
+      maxSilentMs: 0,
+      maxPerTurn: 0,
+      repeatAfterSteps: 2,
+      minReminderIntervalMs: 30000,
+      minTurnsBetweenReminders: 1,
+    })
+    const session = createSession()
+    const config = getConfig()
+
+    fireSilentSteps(session, 2, 1, 'interval-a')
+    assert.equal(takeReminder(counterOf(session), config), 2)
+    const firstReminderAt = inspectCounter(session).lastReminderAt
+    assert.equal(firstReminderAt, now)
+
+    handleSessionEvent(session, assistantEvent(1, textBearing(), 'interval-visible'))
+    assert.equal(inspectCounter(session).awaitingFollowUp, false)
+    assert.equal(inspectCounter(session).lastReminderAt, firstReminderAt)
+
+    now += 2000
+    fireSilentSteps(session, 2, 1, 'interval-b')
+    assert.equal(inspectCounter(session).silentSteps, 2)
+    assert.equal(takeReminder(counterOf(session), config), null)
+
+    now += 27999
+    assert.equal(takeReminder(counterOf(session), config), null)
+    now += 1
+    assert.equal(now - firstReminderAt, 30000)
+    assert.equal(takeReminder(counterOf(session), config), 2)
+
+    const timed = createSession()
+    writeConfig({
+      reasoningSteps: 4,
+      maxSilentMs: 1000,
+      maxPerTurn: 0,
+      repeatAfterSteps: 2,
+      minReminderIntervalMs: 30000,
+      minTurnsBetweenReminders: 1,
+    })
+    const timedConfig = getConfig()
+    fireSilentSteps(timed, 4, 1, 'interval-time-a')
+    assert.equal(takeReminder(counterOf(timed), timedConfig), 4)
+    handleSessionEvent(timed, assistantEvent(1, textBearing(), 'interval-time-visible'))
+    now += 2000
+    handleSessionEvent(timed, assistantEvent(1, toolCallOnly(), 'interval-time-step'))
+    assert.equal(takeReminder(counterOf(timed), timedConfig), null)
+    now += 28000
+    assert.equal(takeReminder(counterOf(timed), timedConfig), 1)
   })
 })
 

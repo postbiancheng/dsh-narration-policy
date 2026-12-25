@@ -4,7 +4,7 @@
 
 本仓库是基于 MIT 许可上游 [hentai-joshu/dsh-narration-policy](https://github.com/hentai-joshu/dsh-narration-policy) 的优化版本。`LICENSE` 保留原版权声明，并注明本仓库的修改。
 
-当前版本：**1.7.0**。运行时零依赖，只用 Node 内置模块；不引入额外模型调用。
+当前版本：**1.7.1**。运行时零依赖，只用 Node 内置模块；不引入额外模型调用。
 
 ## 相对上游的优化
 
@@ -23,12 +23,15 @@
 5. **v1.7.0：长任务不再一次提醒后永久沉默**  
    同时跟踪沉默步数和距上次可见正文的时间。发出提醒不会被当成模型已经汇报。首次提醒之后，若仍无可见正文，按 `repeatAfterSteps` / `minReminderIntervalMs` 限频补提醒，直到 `maxPerTurn`。跨回合冷却不会饿死一个自身已经持续沉默的新长回合。
 
+6. **v1.7.1：空闲时间不计入任务沉默，提醒间隔全局生效**  
+   每个会话记录 `turnStartedAt`。按时长判断沉默时，以 `turnStartedAt` 与 `lastVisibleTextAt` 的较晚值为起点，回合之间的空闲不会让新回合第 1 步立刻触发提醒。`minReminderIntervalMs` 在 `lastReminderAt` 已设置时对步数触发和时长触发都生效，不再只限制 `awaitingFollowUp` 期间的补提醒。
+
 其余行为：按 mtime 热加载配置、环境变量覆盖、所有钩子 try/catch 失败放行。配置文件热更新失败时保留上一次有效配置；只有文件被删除才回落到默认值。
 
 ## 两层，都只做加法
 
 1. **静态提示层**（常开）：往系统提示追加 `## 过程汇报（Preamble）`，order `9000`，逐字节恒定，不破坏前缀缓存。静态提示是进程级的，工作区过滤只作用于计数和提醒。
-2. **沉默提醒**（默认开，可关）：连续 `reasoningSteps` 步没有正文，或距上次可见正文超过 `maxSilentMs` 且至少已有 1 步沉默后，把一条提醒作为 **context 消息** 放进下一步输入。触发点：工具执行完（`tools/post-execute`），以及每步开始前（`agent/pre-step`，覆盖只思考、不调工具的步）。两者共用额度，先到先得。
+2. **沉默提醒**（默认开，可关）：连续 `reasoningSteps` 步没有正文，或距本轮开始 / 上次可见正文（取较晚者）超过 `maxSilentMs` 且至少已有 1 步沉默后，把一条提醒作为 **context 消息** 放进下一步输入。触发点：工具执行完（`tools/post-execute`），以及每步开始前（`agent/pre-step`，覆盖只思考、不调工具的步）。两者共用额度，先到先得。
 
 提醒只在步骤/工具边界检查，不会为单个仍在运行的长工具调用另开定时器，也不会强迫模型编造进展。
 
@@ -63,9 +66,9 @@
 - `reasoningSteps`：连续多少步「没有正文」提醒一次，默认 `4`。必须是 `>= 1` 的整数。
 - `maxPerTurn`：同一回合最多提醒几次，默认 `3`；`0` 表示不限制。必须是 `>= 0` 的整数。`null`、空字符串、布尔值都无效。
 - `minTurnsBetweenReminders`：两次提醒至少隔几个回合，默认 `3`；`1` 等于取消跨回合限制。若新回合自身沉默达到 `reasoningSteps + repeatAfterSteps`，或已超过 `maxSilentMs`，仍会提醒，避免长任务被冷却饿死。上下文压缩完成后冷却会清零。
-- `maxSilentMs`：距上次用户可见正文超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。默认 `90000`。`0` 关闭按时长触发。空闲时间本身不会单独触发。
+- `maxSilentMs`：距本轮开始或上次用户可见正文（取较晚值）超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。默认 `90000`。`0` 关闭按时长触发。回合之间的空闲时间不计入任务沉默，也不会单独触发。
 - `repeatAfterSteps`：发出提醒后若仍无可见正文，至少再沉默这么多步才允许补提醒。默认 `4`。
-- `minReminderIntervalMs`：两次提醒之间的最短间隔，默认 `0`（只按步数限频）。
+- `minReminderIntervalMs`：同一会话里两次提醒之间的最短间隔，默认 `0`（关闭该间隔）。只要已经发过提醒，步数触发和时长触发都要等满这个间隔；模型中途输出可见正文也不会提前解除。
 - `mode`：`context`（默认，注入提醒）/ `deny`（实验性，拒绝同一工具批次）。
 - `reminder`：`false` 时只保留静态提示。
 - `disabledWorkspaces`：这些路径及其子目录不计数、不提醒。适合后台/无人值守工作区。
@@ -79,7 +82,7 @@
 ## 计数口径
 
 - **一步 = 一条 assistant 消息**。同一 message ID 的重复投递只计一次。
-- 「说了话」= 消息里有非空 `text` 块；`reasoning` 不算说话。可见正文会清零 `silentSteps`，并刷新 `lastVisibleTextAt`。
+- 「说了话」= 消息里有非空 `text` 块；`reasoning` 不算说话。可见正文会清零 `silentSteps`，并刷新 `lastVisibleTextAt`。新回合开始时刷新 `turnStartedAt`。按时长计算的沉默从这两者的较晚值起算。
 - 没有非空 text，且有 reasoning 或 tool-call，计数 +1。
 - **发出提醒 ≠ 完成汇报**。提醒只增加 `reminders`，不会把 `silentSteps` 清零。
 - 子代理（`session.meta.origin === 'subagent'` 或 `delegationDepth > 0`）不参与。
@@ -156,7 +159,7 @@ Desktop 在 Plugins 页移除后重启即可。只想关掉提醒、保留静态
 node --test
 ```
 
-覆盖沉默计数、回合守卫、冷却与压缩去重、工作区过滤、`context` / `deny`、长任务补提醒、按时长触发、消息 ID 去重、并行 deny 批次、钩子协同，以及严格配置校验。GitHub Actions 会在 push 和 pull request 时用 Node 22 跑同一套测试。
+覆盖沉默计数、回合守卫、冷却与压缩去重、工作区过滤、`context` / `deny`、长任务补提醒、按时长触发、空闲回合基线、全局提醒间隔、消息 ID 去重、并行 deny 批次、钩子协同，以及严格配置校验。GitHub Actions 会在 push 和 pull request 时用 Node 22 跑同一套测试。
 
 ## 许可
 

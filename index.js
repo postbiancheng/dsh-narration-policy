@@ -49,12 +49,12 @@ export const DEFAULTS = {
   maxPerTurn: 3,
   // 两次提醒之间至少隔几个回合。新回合若自身达到持续沉默阈值，不会被冷却饿死。
   minTurnsBetweenReminders: 3,
-  // 距上次用户可见正文超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。
-  // 0 表示关闭按时长触发。提醒只在步骤/工具边界检查，不会为单个长工具调用另开定时器。
+  // 距本轮开始或上次用户可见正文（取较晚者）超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。
+  // 回合之间的空闲时间不计入任务沉默。0 表示关闭按时长触发。提醒只在步骤/工具边界检查，不会为单个长工具调用另开定时器。
   maxSilentMs: 90000,
   // 发出提醒后若仍无可见正文，至少再沉默这么多步才允许补提醒。
   repeatAfterSteps: 4,
-  // 两次提醒之间的最短间隔。0 表示只按步数限频。
+  // 两次提醒之间的最短间隔，对步数触发和时长触发都全局生效。0 表示关闭该间隔。
   minReminderIntervalMs: 0,
   // 'context' = 不打断工具，只在下一步注入一条提醒（默认，无 Error）
   // 'deny'    = 实验性：拒绝同一工具批次（会显示成 Error:）
@@ -233,6 +233,7 @@ function createSessionState() {
     turnIndex: 0,
     lastReminderTurnIndex: null,
     lastVisibleTextAt: nowMs(),
+    turnStartedAt: nowMs(),
     lastReminderAt: null,
     silentStepsAtLastReminder: 0,
     awaitingFollowUp: false,
@@ -267,6 +268,7 @@ export function inspectCounter(session) {
     turnIndex: counter.turnIndex,
     lastReminderTurnIndex: counter.lastReminderTurnIndex,
     lastVisibleTextAt: counter.lastVisibleTextAt,
+    turnStartedAt: counter.turnStartedAt,
     lastReminderAt: counter.lastReminderAt,
     silentStepsAtLastReminder: counter.silentStepsAtLastReminder,
     awaitingFollowUp: counter.awaitingFollowUp,
@@ -348,9 +350,14 @@ export function isWorkspaceEnabled(session, config = getConfig()) {
   return enabled.some((prefix) => pathMatchesPrefix(workspace, prefix))
 }
 
+function silenceBaselineAt(counter, now) {
+  const visibleAt = typeof counter.lastVisibleTextAt === 'number' ? counter.lastVisibleTextAt : now
+  const turnAt = typeof counter.turnStartedAt === 'number' ? counter.turnStartedAt : now
+  return Math.max(visibleAt, turnAt)
+}
+
 function elapsedSinceVisible(counter, now) {
-  const started = typeof counter.lastVisibleTextAt === 'number' ? counter.lastVisibleTextAt : now
-  return Math.max(0, now - started)
+  return Math.max(0, now - silenceBaselineAt(counter, now))
 }
 
 export function isSilenceThresholdMet(counter, config, now = nowMs()) {
@@ -388,18 +395,16 @@ export function sessionEligible(session, config = getConfig()) {
   return isWorkspaceEnabled(session, config)
 }
 
-function followUpReady(counter, config, now) {
+function followUpReady(counter, config) {
   if (!counter.awaitingFollowUp) return true
   const stepsSince = counter.silentSteps - counter.silentStepsAtLastReminder
-  if (stepsSince < config.repeatAfterSteps) return false
-  if (
-    config.minReminderIntervalMs > 0
-    && counter.lastReminderAt != null
-    && now - counter.lastReminderAt < config.minReminderIntervalMs
-  ) {
-    return false
-  }
-  return true
+  return stepsSince >= config.repeatAfterSteps
+}
+
+function reminderIntervalOpen(counter, config, now) {
+  if (!(config.minReminderIntervalMs > 0)) return true
+  if (counter.lastReminderAt == null) return true
+  return now - counter.lastReminderAt >= config.minReminderIntervalMs
 }
 
 // 共享判断：够不够格提醒。够格就记下「已发送提醒」，但不把沉默步数清零。
@@ -407,7 +412,8 @@ function followUpReady(counter, config, now) {
 export function takeReminder(counter, config, now = nowMs()) {
   if (!isSilenceThresholdMet(counter, config, now)) return null
   if (config.maxPerTurn > 0 && counter.reminders >= config.maxPerTurn) return null
-  if (!followUpReady(counter, config, now)) return null
+  if (!reminderIntervalOpen(counter, config, now)) return null
+  if (!followUpReady(counter, config)) return null
   if (!turnsGateOpen(counter, config, now)) return null
   const steps = counter.silentSteps
   counter.reminders += 1
@@ -464,7 +470,7 @@ export function isSilentStep(blocks) {
   return hasReasoning(blocks) || hasToolCall(blocks)
 }
 
-export function applyTurn(counter, turn) {
+export function applyTurn(counter, turn, now = nowMs()) {
   if (turn === undefined) return false
   if (turn !== counter.turn) {
     counter.turn = turn
@@ -474,6 +480,7 @@ export function applyTurn(counter, turn) {
     counter.awaitingFollowUp = false
     counter.silentStepsAtLastReminder = 0
     counter.lastAssistantMessageId = null
+    counter.turnStartedAt = now
     clearDenyBatch(counter)
     return true
   }

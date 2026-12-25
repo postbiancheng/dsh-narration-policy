@@ -8,6 +8,9 @@
  *     也不会像 deny 那样显示成 Error:）。
  *
  * 基于 MIT 上游 hentai-joshu/dsh-narration-policy 优化。
+ *
+ * `mode: "deny"` 为实验性功能：会显示成 Error:，且只应在明确需要强约束时打开。
+ * 默认始终使用无侵入的 `context` 模式。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -20,63 +23,157 @@ export const inject = ['systemPrompt']
 
 const SECTION_NAME = 'narration-policy'
 const SECTION_ORDER = 9000
+const MESSAGE_ID_LIMIT = 256
+const COMPACTION_ID_LIMIT = 64
 
 export const NARRATION_TEXT = `## 过程汇报（Preamble）
 
 ### 按里程碑说人话
 
-- 只在有意义的节点用一两句中文说明：开始新方向、从阅读/排查转到改代码、遇到错误或卡住、完成一个阶段。
+- 只在有意义的节点用一两句说明：开始新方向、从阅读/排查转到改代码、遇到错误或卡住、完成一个阶段。
 - 说明和这次工具调用写在同一条消息里；进入下一阶段时，再补一句看到了什么、接着怎么办。
 - 连续重复的读取、搜索、核对不必逐步解说。不要攒到最后统一汇总。
-- 不写「现在我来看看」「让我检查一下」这类空话，也不为还没做的事提前汇报。不请示、不寒暄、不复述这段对话本身。
+- 不写「现在我来看看」「让我检查一下」这类空话，也不为还没做的事提前汇报。不寒暄、不复述这段对话本身。
+- 过程汇报规则不覆盖用户确认、安全规则、明确的任务要求和用户的语言偏好。需要授权或确认时，仍按原规则询问。
 - 这条贯穿整个会话：长对话、上下文被压缩之后、连续多步操作时同样适用。
 
 ### 压缩后重新对一遍
 
-- 如果对话里出现「This is an automatically generated checkpoint」或「compacted-summary」这类标记，说明前面一段历史刚被压缩成摘要。看到它后，下一条消息先用一两句中文说明接下来要做什么，再调工具。`
+- 如果对话里出现「This is an automatically generated checkpoint」或「compacted-summary」这类标记，说明前面一段历史刚被压缩成摘要。看到它后，下一条消息先说明接下来要做什么，再调工具。`
 
 export const DEFAULTS = {
   // 连续多少步「没有正文、只有思考或工具调用」后提醒一次（一步 = 一条 assistant 消息）
   reasoningSteps: 4,
-  // 同一个回合里最多提醒几次（默认 1 次，避免长回合反复占上下文）；设 0 表示不限制
-  maxPerTurn: 1,
-  // 两次提醒之间至少隔几个回合（默认 3；提醒会留在历史里，压缩前一直占上下文）
+  // 同一个回合里最多提醒几次。默认 3，便于长任务在首次提醒被忽略后继续限频补提醒。
+  // 设 0 表示不限制。
+  maxPerTurn: 3,
+  // 两次提醒之间至少隔几个回合。新回合若自身达到持续沉默阈值，不会被冷却饿死。
   minTurnsBetweenReminders: 3,
+  // 距上次用户可见正文超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。
+  // 0 表示关闭按时长触发。提醒只在步骤/工具边界检查，不会为单个长工具调用另开定时器。
+  maxSilentMs: 90000,
+  // 发出提醒后若仍无可见正文，至少再沉默这么多步才允许补提醒。
+  repeatAfterSteps: 4,
+  // 两次提醒之间的最短间隔。0 表示只按步数限频。
+  minReminderIntervalMs: 0,
   // 'context' = 不打断工具，只在下一步注入一条提醒（默认，无 Error）
-  // 'deny'    = 直接拒绝工具调用（会显示成 Error:，仅在需要强约束时打开）
+  // 'deny'    = 实验性：拒绝同一工具批次（会显示成 Error:）
   mode: 'context',
   reminder: true,
-  // 工作区过滤：路径前缀匹配。拿不到 session 工作区时不过滤。
+  // 工作区过滤：路径前缀匹配。拿不到 session 工作区时看 unknownWorkspacePolicy。
   disabledWorkspaces: [],
   enabledWorkspaces: [],
+  // enabledWorkspaces 非空且工作区未知时：'allow' 仍启用，'deny' 关闭提醒。
+  unknownWorkspacePolicy: 'allow',
 }
 
-const COMPACTION_MARKERS = [
-  'This is an automatically generated checkpoint',
-  'compacted-summary',
-]
+let clockNow = () => Date.now()
 
-let configCache = { path: '', mtime: -1, value: DEFAULTS }
+export function setClock(fn) {
+  clockNow = typeof fn === 'function' ? fn : () => Date.now()
+}
+
+export function resetClock() {
+  clockNow = () => Date.now()
+}
+
+function nowMs() {
+  return clockNow()
+}
+
+let configCache = {
+  path: '',
+  mtime: -1,
+  value: { ...DEFAULTS },
+  warnedPath: '',
+  warnedMtime: null,
+}
 
 function configPath() {
   return process.env.DSH_NARRATION_CONFIG ?? join(homedir(), '.dsh', 'narration-policy.json')
 }
 
-function toInt(value, fallback, min) {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < min) return fallback
-  return Math.floor(n)
+function parseJsonInteger(value, fallback, min) {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) return fallback
+  return value
 }
 
-function toStringArray(value) {
-  if (!Array.isArray(value)) return []
+function parseEnvInteger(raw, min) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return undefined
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < min) return undefined
+  return n
+}
+
+function parseBoolean(value, fallback) {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+function parseEnum(value, allowed, fallback) {
+  return allowed.includes(value) ? value : fallback
+}
+
+function toStringArray(value, fallback = []) {
+  if (value === undefined) return fallback
+  if (!Array.isArray(value)) return fallback
   return value
     .filter((item) => typeof item === 'string' && item.trim() !== '')
     .map((item) => item.trim())
 }
 
+export function normalizeConfig(parsed) {
+  const src = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  return {
+    reasoningSteps: parseJsonInteger(src.reasoningSteps, DEFAULTS.reasoningSteps, 1),
+    maxPerTurn: parseJsonInteger(src.maxPerTurn, DEFAULTS.maxPerTurn, 0),
+    minTurnsBetweenReminders: parseJsonInteger(
+      src.minTurnsBetweenReminders,
+      DEFAULTS.minTurnsBetweenReminders,
+      1,
+    ),
+    maxSilentMs: parseJsonInteger(src.maxSilentMs, DEFAULTS.maxSilentMs, 0),
+    repeatAfterSteps: parseJsonInteger(src.repeatAfterSteps, DEFAULTS.repeatAfterSteps, 1),
+    minReminderIntervalMs: parseJsonInteger(
+      src.minReminderIntervalMs,
+      DEFAULTS.minReminderIntervalMs,
+      0,
+    ),
+    mode: parseEnum(src.mode, ['context', 'deny'], DEFAULTS.mode),
+    reminder: parseBoolean(src.reminder, DEFAULTS.reminder),
+    disabledWorkspaces: toStringArray(src.disabledWorkspaces, DEFAULTS.disabledWorkspaces),
+    enabledWorkspaces: toStringArray(src.enabledWorkspaces, DEFAULTS.enabledWorkspaces),
+    unknownWorkspacePolicy: parseEnum(
+      src.unknownWorkspacePolicy,
+      ['allow', 'deny'],
+      DEFAULTS.unknownWorkspacePolicy,
+    ),
+  }
+}
+
+function applyEnvOverrides(value) {
+  const next = { ...value }
+  const envSteps = parseEnvInteger(process.env.DSH_NARRATION_REASONING_STEPS, 1)
+  if (envSteps !== undefined) next.reasoningSteps = envSteps
+  if (process.env.DSH_NARRATION_REMINDER === '0') next.reminder = false
+  return next
+}
+
 export function resetConfigCache() {
-  configCache = { path: '', mtime: -1, value: DEFAULTS }
+  configCache = {
+    path: '',
+    mtime: -1,
+    value: { ...DEFAULTS },
+    warnedPath: '',
+    warnedMtime: null,
+  }
+}
+
+function warnInvalidConfig(path, mtime, error) {
+  if (configCache.warnedPath === path && configCache.warnedMtime === mtime) return
+  configCache.warnedPath = path
+  configCache.warnedMtime = mtime
+  console.warn('[narration-policy] invalid config, keeping last valid config:', path, error)
 }
 
 export function getConfig() {
@@ -84,48 +181,110 @@ export function getConfig() {
   let mtime
   try {
     mtime = statSync(path).mtimeMs
-  } catch {
-    // 文件不存在：回落到默认值
-    configCache = { path, mtime: -1, value: DEFAULTS }
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      configCache = {
+        path,
+        mtime: -1,
+        value: { ...DEFAULTS },
+        warnedPath: '',
+        warnedMtime: null,
+      }
+      return applyEnvOverrides({ ...configCache.value })
+    }
+    warnInvalidConfig(path, configCache.mtime, error?.message ?? error)
+    return applyEnvOverrides({ ...configCache.value })
   }
-  if (mtime !== undefined && (path !== configCache.path || mtime !== configCache.mtime)) {
+
+  if (path !== configCache.path || mtime !== configCache.mtime) {
     try {
       const parsed = JSON.parse(readFileSync(path, 'utf8'))
-      configCache = { path, mtime, value: { ...DEFAULTS, ...parsed } }
-    } catch {
-      // JSON 非法：也记住这个 mtime，避免每次调用都重读重解析
-      configCache = { path, mtime, value: DEFAULTS }
+      if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('config root must be an object')
+      }
+      configCache = {
+        path,
+        mtime,
+        value: normalizeConfig(parsed),
+        warnedPath: '',
+        warnedMtime: null,
+      }
+    } catch (error) {
+      warnInvalidConfig(path, mtime, error?.message ?? error)
+      configCache = {
+        ...configCache,
+        path,
+        mtime,
+      }
     }
   }
-  const value = { ...configCache.value }
-  value.reasoningSteps = toInt(value.reasoningSteps, DEFAULTS.reasoningSteps, 1)
-  value.maxPerTurn = toInt(value.maxPerTurn, DEFAULTS.maxPerTurn, 0)
-  value.minTurnsBetweenReminders = toInt(value.minTurnsBetweenReminders, DEFAULTS.minTurnsBetweenReminders, 1)
-  if (value.mode !== 'context' && value.mode !== 'deny') value.mode = DEFAULTS.mode
-  if (typeof value.reminder !== 'boolean') value.reminder = DEFAULTS.reminder
-  value.disabledWorkspaces = toStringArray(value.disabledWorkspaces)
-  value.enabledWorkspaces = toStringArray(value.enabledWorkspaces)
-  const envSteps = Number(process.env.DSH_NARRATION_REASONING_STEPS)
-  if (Number.isFinite(envSteps) && envSteps > 0) value.reasoningSteps = Math.floor(envSteps)
-  if (process.env.DSH_NARRATION_REMINDER === '0') value.reminder = false
-  return value
+  return applyEnvOverrides({ ...configCache.value })
 }
 
-/* ---------- 会话计数 ---------- */
+/* ---------- 统一会话状态机 ---------- */
 
-const counters = new WeakMap()
+const sessions = new WeakMap()
+
+function createSessionState() {
+  return {
+    silentSteps: 0,
+    turn: undefined,
+    reminders: 0,
+    turnIndex: 0,
+    lastReminderTurnIndex: null,
+    lastVisibleTextAt: nowMs(),
+    lastReminderAt: null,
+    silentStepsAtLastReminder: 0,
+    awaitingFollowUp: false,
+    lastAssistantMessageId: null,
+    denyBatchKey: null,
+    denyBatchSteps: 0,
+    seenMessageIds: new Set(),
+    messageIdOrder: [],
+    seenCompactionIds: new Set(),
+    compactionIdOrder: [],
+    activeCompactionKey: null,
+    compactionInProgress: false,
+    compactionSeq: 0,
+  }
+}
 
 export function counterOf(session) {
-  let counter = counters.get(session)
+  let counter = sessions.get(session)
   if (counter === undefined) {
-    counter = { silentSteps: 0, turn: undefined, reminders: 0, turnIndex: 0, lastReminderTurnIndex: null }
-    counters.set(session, counter)
+    counter = createSessionState()
+    sessions.set(session, counter)
   }
   return counter
 }
 
 export function inspectCounter(session) {
-  return { ...counterOf(session) }
+  const counter = counterOf(session)
+  return {
+    silentSteps: counter.silentSteps,
+    turn: counter.turn,
+    reminders: counter.reminders,
+    turnIndex: counter.turnIndex,
+    lastReminderTurnIndex: counter.lastReminderTurnIndex,
+    lastVisibleTextAt: counter.lastVisibleTextAt,
+    lastReminderAt: counter.lastReminderAt,
+    silentStepsAtLastReminder: counter.silentStepsAtLastReminder,
+    awaitingFollowUp: counter.awaitingFollowUp,
+    lastAssistantMessageId: counter.lastAssistantMessageId,
+    denyBatchKey: counter.denyBatchKey,
+    denyBatchSteps: counter.denyBatchSteps,
+  }
+}
+
+function rememberBounded(set, order, id, limit) {
+  if (set.has(id)) return false
+  set.add(id)
+  order.push(id)
+  if (order.length > limit) {
+    const expired = order.shift()
+    set.delete(expired)
+  }
+  return true
 }
 
 function sessionOf(agent) {
@@ -178,20 +337,41 @@ export function pathMatchesPrefix(workspace, prefix) {
 
 export function isWorkspaceEnabled(session, config = getConfig()) {
   const workspace = workspacePathOf(session)
-  if (workspace === undefined) return true
   const disabled = Array.isArray(config?.disabledWorkspaces) ? config.disabledWorkspaces : []
-  if (disabled.some((prefix) => pathMatchesPrefix(workspace, prefix))) return false
   const enabled = Array.isArray(config?.enabledWorkspaces) ? config.enabledWorkspaces : []
+  if (workspace === undefined) {
+    if (enabled.length === 0) return true
+    return config?.unknownWorkspacePolicy !== 'deny'
+  }
+  if (disabled.some((prefix) => pathMatchesPrefix(workspace, prefix))) return false
   if (enabled.length === 0) return true
   return enabled.some((prefix) => pathMatchesPrefix(workspace, prefix))
 }
 
-// 两次提醒之间至少隔 minTurnsBetweenReminders 个回合（提醒会留在历史里占上下文）
-export function turnsGateOpen(counter, config) {
+function elapsedSinceVisible(counter, now) {
+  const started = typeof counter.lastVisibleTextAt === 'number' ? counter.lastVisibleTextAt : now
+  return Math.max(0, now - started)
+}
+
+export function isSilenceThresholdMet(counter, config, now = nowMs()) {
+  if (counter.silentSteps < 1) return false
+  if (counter.silentSteps >= config.reasoningSteps) return true
+  return config.maxSilentMs > 0 && elapsedSinceVisible(counter, now) >= config.maxSilentMs
+}
+
+function cooldownBypassSteps(config) {
+  return config.reasoningSteps + Math.max(config.repeatAfterSteps, 1)
+}
+
+// 跨回合冷却仍会挡住「刚过线」的短沉默；新回合若自身持续沉默到更高阈值，允许提醒。
+export function turnsGateOpen(counter, config, now = nowMs()) {
   if (counter.lastReminderTurnIndex === null) return true
-  // 同一回合内由 maxPerTurn 管，不再受跨回合最小间隔限制
   if (counter.turnIndex === counter.lastReminderTurnIndex) return true
-  return counter.turnIndex - counter.lastReminderTurnIndex >= config.minTurnsBetweenReminders
+  if (counter.turnIndex - counter.lastReminderTurnIndex >= config.minTurnsBetweenReminders) return true
+  if (counter.silentSteps >= cooldownBypassSteps(config)) return true
+  return counter.silentSteps >= 1
+    && config.maxSilentMs > 0
+    && elapsedSinceVisible(counter, now) >= config.maxSilentMs
 }
 
 export function isTopLevel(session) {
@@ -208,17 +388,55 @@ export function sessionEligible(session, config = getConfig()) {
   return isWorkspaceEnabled(session, config)
 }
 
-// 共享判断：够不够格提醒。够格就「消费」这次额度并返回当时的沉默步数，否则返回 null。
-// 这样 pre-step / post-execute / pre-execute 三个钩子不会重复提醒。
-export function takeReminder(counter, config) {
-  if (counter.silentSteps < config.reasoningSteps) return null
+function followUpReady(counter, config, now) {
+  if (!counter.awaitingFollowUp) return true
+  const stepsSince = counter.silentSteps - counter.silentStepsAtLastReminder
+  if (stepsSince < config.repeatAfterSteps) return false
+  if (
+    config.minReminderIntervalMs > 0
+    && counter.lastReminderAt != null
+    && now - counter.lastReminderAt < config.minReminderIntervalMs
+  ) {
+    return false
+  }
+  return true
+}
+
+// 共享判断：够不够格提醒。够格就记下「已发送提醒」，但不把沉默步数清零。
+// 发送提醒 ≠ 模型已经完成可见汇报。三个钩子共用这一处，先到先得。
+export function takeReminder(counter, config, now = nowMs()) {
+  if (!isSilenceThresholdMet(counter, config, now)) return null
   if (config.maxPerTurn > 0 && counter.reminders >= config.maxPerTurn) return null
-  if (!turnsGateOpen(counter, config)) return null
+  if (!followUpReady(counter, config, now)) return null
+  if (!turnsGateOpen(counter, config, now)) return null
   const steps = counter.silentSteps
-  counter.silentSteps = 0
   counter.reminders += 1
   counter.lastReminderTurnIndex = counter.turnIndex
+  counter.lastReminderAt = now
+  counter.silentStepsAtLastReminder = counter.silentSteps
+  counter.awaitingFollowUp = true
   return steps
+}
+
+export function currentBatchKey(counter) {
+  if (counter.lastAssistantMessageId) {
+    return `msg:${counter.lastAssistantMessageId}:${counter.turnIndex}`
+  }
+  return `step:${counter.turnIndex}:${counter.silentSteps}`
+}
+
+export function markDenyBatch(counter, steps) {
+  counter.denyBatchKey = currentBatchKey(counter)
+  counter.denyBatchSteps = steps
+}
+
+export function denyBatchActive(counter) {
+  return counter.denyBatchKey != null && counter.denyBatchKey === currentBatchKey(counter)
+}
+
+function clearDenyBatch(counter) {
+  counter.denyBatchKey = null
+  counter.denyBatchSteps = 0
 }
 
 export function blocksOf(message) {
@@ -253,14 +471,21 @@ export function applyTurn(counter, turn) {
     counter.turnIndex += 1
     counter.silentSteps = 0
     counter.reminders = 0
+    counter.awaitingFollowUp = false
+    counter.silentStepsAtLastReminder = 0
+    counter.lastAssistantMessageId = null
+    clearDenyBatch(counter)
     return true
   }
   return false
 }
 
-export function recordAssistantStep(counter, blocks) {
+export function recordAssistantStep(counter, blocks, now = nowMs()) {
   if (hasText(blocks)) {
     counter.silentSteps = 0
+    counter.lastVisibleTextAt = now
+    counter.awaitingFollowUp = false
+    counter.silentStepsAtLastReminder = 0
     return
   }
   if (isSilentStep(blocks)) counter.silentSteps += 1
@@ -269,64 +494,144 @@ export function recordAssistantStep(counter, blocks) {
 export function resetReminderCooldown(counter) {
   counter.lastReminderTurnIndex = null
   counter.reminders = 0
+  counter.awaitingFollowUp = false
 }
 
-function collectText(value, depth, out) {
-  if (value == null || depth > 6) return
-  if (typeof value === 'string') {
-    out.push(value)
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectText(item, depth + 1, out)
-    return
-  }
-  if (typeof value === 'object') {
-    if (typeof value.text === 'string') out.push(value.text)
-    if (typeof value.summary === 'string') out.push(value.summary)
-    if (value.content !== undefined) collectText(value.content, depth + 1, out)
-    if (value.message !== undefined) collectText(value.message, depth + 1, out)
-    if (value.data !== undefined) collectText(value.data, depth + 1, out)
-    if (Array.isArray(value.summary)) collectText(value.summary, depth + 1, out)
-  }
+function eventRole(event) {
+  return event?.data?.message?.role ?? event?.data?.role ?? event?.role
 }
 
-function eventText(event) {
-  const parts = []
-  collectText(event, 0, parts)
-  return parts.join('\n')
+function eventSourceKind(event) {
+  return event?.data?.message?.source?.kind
+    ?? event?.data?.source?.kind
+    ?? event?.source?.kind
 }
 
-export function isCompactionSignal(event) {
+export function isUserOriginEvent(event) {
+  if (event?.type === 'user/message') return true
+  if (eventRole(event) === 'user') return true
+  if (eventSourceKind(event) === 'user') return true
+  return false
+}
+
+function compactionTypeOf(event) {
+  return typeof event?.type === 'string' ? event.type : ''
+}
+
+export function isCompactionStart(event) {
+  const type = compactionTypeOf(event)
+  return type === 'compaction/start' || type === 'compaction/begin'
+}
+
+export function isCompactionCompletion(event) {
   try {
-    const type = event?.type
-    if (typeof type === 'string' && type.startsWith('compaction/')) {
-      if (type === 'compaction/end' && event?.data?.error) return false
-      return type === 'compaction/summary'
-        || type === 'compaction/end'
-        || type === 'compaction/prune'
-        || type === 'compaction/start'
-    }
-    // 系统提示本身会提到这些标记，不能拿 system/message 当压缩信号。
+    if (isUserOriginEvent(event)) return false
+    const type = compactionTypeOf(event)
     if (type === 'system/message') return false
-    if (type !== 'user/message' && type !== 'assistant/message' && type !== undefined) return false
-    const text = eventText(event)
-    return COMPACTION_MARKERS.some((marker) => text.includes(marker))
+    if (type === 'compaction/end') return !event?.data?.error
+    if (type === 'compaction/summary' || type === 'compaction/prune' || type === 'compaction/complete') {
+      return true
+    }
+    if (type.startsWith('compaction/')) {
+      if (/(start|begin|progress|update)/.test(type)) return false
+      return /(end|complete|completed|summary|done|success|prune)/.test(type)
+    }
+    return false
   } catch {
     return false
   }
 }
 
+// 仅把宿主明确的压缩完成事件视为重置信号。普通用户正文、start / 进行中事件都不算。
+export function isCompactionSignal(event) {
+  return isCompactionCompletion(event)
+}
+
+function explicitCompactionId(event) {
+  return firstNonEmptyString(
+    event?.data?.compactionId,
+    event?.data?.id,
+    event?.id,
+  )
+}
+
+function compactionKeyOf(event, counter) {
+  if (counter.compactionInProgress && counter.activeCompactionKey) {
+    return counter.activeCompactionKey
+  }
+  const explicit = explicitCompactionId(event)
+  if (explicit) return `id:${explicit}`
+  if (event?.data?.turn !== undefined && event?.data?.turn !== null) {
+    return `turn:${event.data.turn}`
+  }
+  if (counter.activeCompactionKey) return counter.activeCompactionKey
+  if (counter.turn !== undefined) return `turn:${counter.turn}`
+  return `seq:${counter.compactionSeq || 1}`
+}
+
+function noteCompactionStart(counter, event) {
+  const explicit = explicitCompactionId(event)
+  if (explicit) {
+    counter.activeCompactionKey = `id:${explicit}`
+  } else if (event?.data?.turn !== undefined && event?.data?.turn !== null) {
+    counter.activeCompactionKey = `turn:${event.data.turn}`
+  } else {
+    counter.compactionSeq += 1
+    counter.activeCompactionKey = `seq:${counter.compactionSeq}`
+  }
+  counter.compactionInProgress = true
+}
+
+function resetOnCompaction(counter, event) {
+  const key = compactionKeyOf(event, counter)
+  const type = compactionTypeOf(event)
+  if (type === 'compaction/end' || type === 'compaction/complete') {
+    counter.compactionInProgress = false
+  }
+  if (!rememberBounded(counter.seenCompactionIds, counter.compactionIdOrder, key, COMPACTION_ID_LIMIT)) {
+    return false
+  }
+  resetReminderCooldown(counter)
+  counter.activeCompactionKey = key
+  return true
+}
+
+function messageIdOf(event) {
+  const message = event?.data?.message
+  return firstNonEmptyString(
+    message?.id,
+    event?.data?.messageId,
+    event?.data?.id,
+    event?.id,
+  )
+}
+
 export function handleSessionEvent(session, event, config = getConfig()) {
   if (!sessionEligible(session, config)) return
   const counter = counterOf(session)
-  if (isCompactionSignal(event)) {
-    resetReminderCooldown(counter)
+
+  if (isCompactionStart(event) && !isUserOriginEvent(event)) {
+    noteCompactionStart(counter, event)
+  } else if (isCompactionCompletion(event)) {
+    resetOnCompaction(counter, event)
   }
+
   if (event?.type !== 'assistant/message') return
+  const messageId = messageIdOf(event)
+  if (messageId && !rememberBounded(
+    counter.seenMessageIds,
+    counter.messageIdOrder,
+    messageId,
+    MESSAGE_ID_LIMIT,
+  )) {
+    return
+  }
+
   const blocks = blocksOf(event.data?.message)
   if (blocks.length === 0) return
   applyTurn(counter, event.data?.turn)
+  clearDenyBatch(counter)
+  if (messageId) counter.lastAssistantMessageId = messageId
   recordAssistantStep(counter, blocks)
 }
 
@@ -334,8 +639,9 @@ export function handleSessionEvent(session, event, config = getConfig()) {
 
 export function nudgeText(steps) {
   return `过程汇报提醒：你已连续 ${steps} 步没有留下文字。`
-    + '请在当前节点用一两句中文说明接下来要做什么、为什么，把说明和这次工具调用写在同一条消息里。'
+    + '请在当前节点用一两句说明接下来要做什么、为什么，把说明和这次工具调用写在同一条消息里。'
     + '之后按里程碑汇报即可：换方向、开始改代码、卡住或完成阶段时再说；连续重复的读取或搜索不必逐步解说。'
+    + '这不改变用户确认、安全规则、任务要求或语言偏好。'
 }
 
 export function noticeMessage(steps) {
@@ -345,6 +651,10 @@ export function noticeMessage(steps) {
     content: [{ type: 'text', text: nudgeText(steps) }],
     source: Object.freeze({ kind: SECTION_NAME, form: 'notice', summary: '过程汇报提醒' }),
   }
+}
+
+function denyDecision(steps) {
+  return { kind: 'deny', reason: nudgeText(steps), info: { name: 'NarrationRequired', code: 'NARRATION_REQUIRED' } }
 }
 
 export function apply(ctx) {
@@ -361,7 +671,7 @@ export function apply(ctx) {
     }
   })
 
-  // 强约束模式：直接拒绝（会显示成 Error:，默认不开启）
+  // 实验性 deny：同一 assistant 步 / 工具批次内，一旦触发提醒，后续同批工具一并拒绝。
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
     try {
@@ -371,9 +681,11 @@ export function apply(ctx) {
       const session = sessionOf(exec?.agent)
       if (!sessionEligible(session, config)) return decision
       const counter = counterOf(session)
+      if (denyBatchActive(counter)) return denyDecision(counter.denyBatchSteps)
       const steps = takeReminder(counter, config)
       if (steps === null) return decision
-      return { kind: 'deny', reason: nudgeText(steps), info: { name: 'NarrationRequired', code: 'NARRATION_REQUIRED' } }
+      markDenyBatch(counter, steps)
+      return denyDecision(steps)
     } catch (error) {
       console.warn('[narration-policy] pre-execute failed:', error)
       return decision

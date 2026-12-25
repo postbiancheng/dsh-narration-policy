@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync, unlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,8 +16,10 @@ import {
   isCompactionSignal,
   isSilentStep,
   isWorkspaceEnabled,
+  resetClock,
   resetConfigCache,
   resetReminderCooldown,
+  setClock,
   takeReminder,
 } from '../index.js'
 
@@ -28,6 +30,7 @@ const ORIGINAL_ENV = {
 }
 
 let tempDir
+let now = 1_700_000_000_000
 
 function restoreEnv() {
   for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
@@ -44,12 +47,22 @@ function writeConfig(value) {
   return path
 }
 
-function assistantEvent(turn, blocks) {
+function writeRawConfig(path, text, mtimeMs) {
+  writeFileSync(path, text)
+  if (mtimeMs !== undefined) {
+    const stamp = new Date(mtimeMs)
+    utimesSync(path, stamp, stamp)
+  }
+}
+
+function assistantEvent(turn, blocks, id) {
+  const message = { content: blocks }
+  if (id !== undefined) message.id = id
   return {
     type: 'assistant/message',
     data: {
       turn,
-      message: { content: blocks },
+      message,
     },
   }
 }
@@ -95,22 +108,36 @@ function createCtx() {
   }
 }
 
-async function fireSilentSteps(session, count, startTurn = 1) {
+async function fireSilentSteps(session, count, startTurn = 1, idPrefix) {
   for (let i = 0; i < count; i += 1) {
-    handleSessionEvent(session, assistantEvent(startTurn, toolCallOnly()))
+    const id = idPrefix === undefined ? undefined : `${idPrefix}-${startTurn}-${i}`
+    handleSessionEvent(session, assistantEvent(startTurn, toolCallOnly(), id))
   }
+}
+
+function collectReminders(session, config, steps, turn = 1) {
+  const hits = []
+  for (let i = 0; i < steps; i += 1) {
+    handleSessionEvent(session, assistantEvent(turn, toolCallOnly(), `long-${turn}-${i}`))
+    const taken = takeReminder(counterOf(session), config)
+    if (taken !== null) hits.push({ step: i + 1, silentSteps: taken })
+  }
+  return hits
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'dsh-narration-'))
   delete process.env.DSH_NARRATION_REASONING_STEPS
   delete process.env.DSH_NARRATION_REMINDER
+  now = 1_700_000_000_000
+  setClock(() => now)
   writeConfig({})
 })
 
 afterEach(() => {
   restoreEnv()
   resetConfigCache()
+  resetClock()
   if (tempDir) rmSync(tempDir, { recursive: true, force: true })
 })
 
@@ -147,6 +174,15 @@ describe('silent step counting', () => {
     ]))
     assert.equal(inspectCounter(session).silentSteps, 1)
   })
+
+  it('counts a redelivered assistant message ID only once', () => {
+    const session = createSession()
+    const event = assistantEvent(1, toolCallOnly(), 'msg-replay-1')
+    handleSessionEvent(session, event)
+    handleSessionEvent(session, event)
+    handleSessionEvent(session, { ...event, data: { ...event.data, message: { ...event.data.message } } })
+    assert.equal(inspectCounter(session).silentSteps, 1)
+  })
 })
 
 describe('turn change and undefined-turn guard', () => {
@@ -180,7 +216,18 @@ describe('turn change and undefined-turn guard', () => {
   })
 
   it('applyTurn ignores undefined turns', () => {
-    const counter = { silentSteps: 3, turn: 4, reminders: 1, turnIndex: 2, lastReminderTurnIndex: 2 }
+    const counter = {
+      silentSteps: 3,
+      turn: 4,
+      reminders: 1,
+      turnIndex: 2,
+      lastReminderTurnIndex: 2,
+      awaitingFollowUp: true,
+      silentStepsAtLastReminder: 3,
+      lastAssistantMessageId: 'keep',
+      denyBatchKey: 'batch',
+      denyBatchSteps: 3,
+    }
     assert.equal(applyTurn(counter, undefined), false)
     assert.deepEqual(counter, {
       silentSteps: 3,
@@ -188,25 +235,31 @@ describe('turn change and undefined-turn guard', () => {
       reminders: 1,
       turnIndex: 2,
       lastReminderTurnIndex: 2,
+      awaitingFollowUp: true,
+      silentStepsAtLastReminder: 3,
+      lastAssistantMessageId: 'keep',
+      denyBatchKey: 'batch',
+      denyBatchSteps: 3,
     })
   })
 })
 
 describe('cooldown and compaction reset', () => {
   it('honors minTurnsBetweenReminders until compaction clears the cooldown', () => {
-    writeConfig({ reasoningSteps: 2, minTurnsBetweenReminders: 3, maxPerTurn: 1 })
+    writeConfig({ reasoningSteps: 2, minTurnsBetweenReminders: 3, maxPerTurn: 1, repeatAfterSteps: 4 })
     const session = createSession()
     const config = getConfig()
 
     fireSilentSteps(session, 2, 1)
     assert.equal(takeReminder(counterOf(session), config), 2)
     assert.equal(inspectCounter(session).lastReminderTurnIndex, 1)
+    assert.equal(inspectCounter(session).silentSteps, 2)
 
     handleSessionEvent(session, assistantEvent(2, toolCallOnly()))
     fireSilentSteps(session, 2, 2)
     assert.equal(takeReminder(counterOf(session), config), null)
 
-    handleSessionEvent(session, { type: 'compaction/summary', data: { summary: [] } })
+    handleSessionEvent(session, { type: 'compaction/summary', data: { id: 'c-1', summary: [] } })
     const afterCompact = inspectCounter(session)
     assert.equal(afterCompact.lastReminderTurnIndex, null)
     assert.equal(afterCompact.reminders, 0)
@@ -216,7 +269,7 @@ describe('cooldown and compaction reset', () => {
     assert.equal(takeReminder(counterOf(session), getConfig()), 2)
   })
 
-  it('resets cooldown from compacted-summary markers on user messages', () => {
+  it('does not reset cooldown from ordinary user messages containing compacted-summary', () => {
     const session = createSession()
     const counter = counterOf(session)
     counter.lastReminderTurnIndex = 4
@@ -225,13 +278,27 @@ describe('cooldown and compaction reset', () => {
       type: 'user/message',
       data: {
         message: {
+          role: 'user',
+          source: { kind: 'user' },
           content: [{ type: 'text', text: 'compacted-summary: earlier work was folded.' }],
         },
       },
     })
+    handleSessionEvent(session, {
+      type: 'user/message',
+      data: {
+        message: {
+          content: [{ type: 'text', text: 'This is an automatically generated checkpoint' }],
+        },
+      },
+    })
     const snapshot = inspectCounter(session)
-    assert.equal(snapshot.lastReminderTurnIndex, null)
-    assert.equal(snapshot.reminders, 0)
+    assert.equal(snapshot.lastReminderTurnIndex, 4)
+    assert.equal(snapshot.reminders, 1)
+    assert.equal(isCompactionSignal({
+      type: 'user/message',
+      data: { message: { content: [{ type: 'text', text: 'compacted-summary' }] } },
+    }), false)
   })
 
   it('does not treat the static system prompt markers as compaction', () => {
@@ -239,8 +306,40 @@ describe('cooldown and compaction reset', () => {
       type: 'system/message',
       data: { message: { content: [{ type: 'text', text: NARRATION_TEXT }] } },
     }), false)
-    assert.equal(isCompactionSignal({ type: 'compaction/start', data: { turn: 1 } }), true)
+    assert.equal(isCompactionSignal({ type: 'compaction/start', data: { turn: 1 } }), false)
     assert.equal(isCompactionSignal({ type: 'compaction/end', data: { turn: 1, error: 'boom' } }), false)
+    assert.equal(isCompactionSignal({ type: 'compaction/end', data: { turn: 1 } }), true)
+  })
+
+  it('resets a compaction lifecycle only once and ignores duplicate IDs', () => {
+    const session = createSession()
+    const counter = counterOf(session)
+    counter.lastReminderTurnIndex = 3
+    counter.reminders = 2
+
+    handleSessionEvent(session, { type: 'compaction/start', data: { id: 'cmp-9', turn: 3 } })
+    assert.equal(inspectCounter(session).lastReminderTurnIndex, 3)
+
+    handleSessionEvent(session, { type: 'compaction/summary', data: { id: 'cmp-9', turn: 3, summary: [] } })
+    assert.equal(inspectCounter(session).lastReminderTurnIndex, null)
+    assert.equal(inspectCounter(session).reminders, 0)
+
+    counter.lastReminderTurnIndex = 8
+    counter.reminders = 1
+    handleSessionEvent(session, { type: 'compaction/end', data: { id: 'cmp-9', turn: 3 } })
+    handleSessionEvent(session, { type: 'compaction/summary', data: { id: 'cmp-9', turn: 3, summary: [] } })
+    assert.equal(inspectCounter(session).lastReminderTurnIndex, 8)
+    assert.equal(inspectCounter(session).reminders, 1)
+
+    const bare = createSession()
+    const bareCounter = counterOf(bare)
+    bareCounter.lastReminderTurnIndex = 2
+    bareCounter.reminders = 1
+    handleSessionEvent(bare, { type: 'compaction/start', data: { turn: 2 } })
+    handleSessionEvent(bare, { type: 'compaction/summary', data: { turn: 2, summary: [] } })
+    handleSessionEvent(bare, { type: 'compaction/end', data: { turn: 2 } })
+    assert.equal(inspectCounter(bare).lastReminderTurnIndex, null)
+    assert.equal(inspectCounter(bare).reminders, 0)
   })
 
   it('resetReminderCooldown only clears reminder gates', () => {
@@ -290,6 +389,26 @@ describe('workspace filtering', () => {
     assert.equal(isWorkspaceEnabled(session, getConfig()), true)
     handleSessionEvent(session, assistantEvent(1, reasoningOnly()))
     assert.equal(inspectCounter(session).silentSteps, 1)
+  })
+
+  it('honors unknownWorkspacePolicy when enabledWorkspaces is set', () => {
+    writeConfig({
+      enabledWorkspaces: ['/Users/me/work'],
+      unknownWorkspacePolicy: 'deny',
+    })
+    const unknown = createSession()
+    assert.equal(isWorkspaceEnabled(unknown, getConfig()), false)
+    handleSessionEvent(unknown, assistantEvent(1, reasoningOnly()))
+    assert.equal(inspectCounter(unknown).silentSteps, 0)
+
+    writeConfig({
+      enabledWorkspaces: ['/Users/me/work'],
+      unknownWorkspacePolicy: 'allow',
+    })
+    assert.equal(isWorkspaceEnabled(createSession(), getConfig()), true)
+
+    writeConfig({ unknownWorkspacePolicy: 'deny' })
+    assert.equal(isWorkspaceEnabled(createSession(), getConfig()), true)
   })
 
   it('does not treat a sibling path as a prefix match', () => {
@@ -347,28 +466,77 @@ describe('context vs deny mode and reminder gates', () => {
     assert.match(deny.reason, /过程汇报提醒/)
   })
 
+  it('denies every tool in a parallel batch once deny mode fires', async () => {
+    writeConfig({ reasoningSteps: 2, mode: 'deny', reminder: true, maxPerTurn: 3 })
+    const ctx = createCtx()
+    apply(ctx)
+    const session = createSession()
+    handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'batch-msg'))
+    handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'batch-msg-2'))
+
+    const decisions = []
+    for (let i = 0; i < 3; i += 1) {
+      decisions.push(await ctx.hooks['tools/pre-execute'](
+        { agent: { session } },
+        async () => ({ kind: 'allow' }),
+      ))
+    }
+    assert.deepEqual(decisions.map((item) => item.kind), ['deny', 'deny', 'deny'])
+    assert.equal(inspectCounter(session).reminders, 1)
+  })
+
+  it('does not inject twice when pre-step and post-execute both run', async () => {
+    writeConfig({ reasoningSteps: 2, mode: 'context', reminder: true, maxPerTurn: 3 })
+    const ctx = createCtx()
+    apply(ctx)
+    const session = createSession()
+    fireSilentSteps(session, 2, 1, 'coord')
+
+    const pre = await ctx.hooks['agent/pre-step'](
+      { agent: { session }, turn: 1 },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(pre.messages.length, 1)
+    assert.equal(pre.messages[0].source.form, 'notice')
+
+    const post = await ctx.hooks['tools/post-execute'](
+      { agent: { session } },
+      { ok: true },
+      async () => ({ additionalContexts: [] }),
+    )
+    assert.deepEqual(post.additionalContexts, [])
+    assert.equal(inspectCounter(session).reminders, 1)
+    assert.equal(inspectCounter(session).silentSteps, 2)
+  })
+
   it('caps reminders with maxPerTurn', () => {
-    writeConfig({ reasoningSteps: 2, maxPerTurn: 1, minTurnsBetweenReminders: 1 })
+    writeConfig({ reasoningSteps: 2, maxPerTurn: 1, minTurnsBetweenReminders: 1, repeatAfterSteps: 2 })
     const session = createSession()
     const config = getConfig()
     fireSilentSteps(session, 2, 1)
     assert.equal(takeReminder(counterOf(session), config), 2)
     fireSilentSteps(session, 2, 1)
     assert.equal(takeReminder(counterOf(session), config), null)
+    assert.equal(inspectCounter(session).silentSteps, 4)
   })
 
   it('allows another reminder in the same turn when maxPerTurn is 0', () => {
-    writeConfig({ reasoningSteps: 2, maxPerTurn: 0, minTurnsBetweenReminders: 3 })
+    writeConfig({
+      reasoningSteps: 2,
+      maxPerTurn: 0,
+      minTurnsBetweenReminders: 3,
+      repeatAfterSteps: 2,
+    })
     const session = createSession()
     const config = getConfig()
     fireSilentSteps(session, 2, 1)
     assert.equal(takeReminder(counterOf(session), config), 2)
     fireSilentSteps(session, 2, 1)
-    assert.equal(takeReminder(counterOf(session), config), 2)
+    assert.equal(takeReminder(counterOf(session), config), 4)
   })
 
   it('blocks a later turn until minTurnsBetweenReminders has elapsed', () => {
-    writeConfig({ reasoningSteps: 1, maxPerTurn: 1, minTurnsBetweenReminders: 3 })
+    writeConfig({ reasoningSteps: 1, maxPerTurn: 1, minTurnsBetweenReminders: 3, repeatAfterSteps: 4 })
     const session = createSession()
     const config = getConfig()
 
@@ -383,6 +551,26 @@ describe('context vs deny mode and reminder gates', () => {
 
     handleSessionEvent(session, assistantEvent(4, toolCallOnly()))
     assert.equal(takeReminder(counterOf(session), config), 1)
+  })
+
+  it('does not starve a later long turn that reaches sustained silence', () => {
+    writeConfig({
+      reasoningSteps: 4,
+      maxPerTurn: 3,
+      minTurnsBetweenReminders: 3,
+      repeatAfterSteps: 4,
+    })
+    const session = createSession()
+    const config = getConfig()
+
+    fireSilentSteps(session, 4, 1, 't1')
+    assert.equal(takeReminder(counterOf(session), config), 4)
+
+    fireSilentSteps(session, 4, 2, 't2')
+    assert.equal(takeReminder(counterOf(session), config), null)
+
+    fireSilentSteps(session, 4, 2, 't2b')
+    assert.equal(takeReminder(counterOf(session), config), 8)
   })
 
   it('skips reminders for disabled workspaces in both modes', async () => {
@@ -406,10 +594,71 @@ describe('context vs deny mode and reminder gates', () => {
   })
 })
 
+describe('long-task silence and follow-up reminders', () => {
+  it('sends an initial reminder and rate-limited follow-ups across 100 silent steps', () => {
+    writeConfig({
+      reasoningSteps: 4,
+      maxPerTurn: 3,
+      repeatAfterSteps: 4,
+      minReminderIntervalMs: 0,
+      minTurnsBetweenReminders: 1,
+    })
+    const session = createSession()
+    const config = getConfig()
+    const hits = collectReminders(session, config, 100, 1)
+    assert.deepEqual(hits.map((item) => item.step), [4, 8, 12])
+    assert.equal(inspectCounter(session).reminders, 3)
+    assert.equal(inspectCounter(session).silentSteps, 100)
+    assert.equal(inspectCounter(session).awaitingFollowUp, true)
+
+    handleSessionEvent(session, assistantEvent(1, textBearing(), 'visible-1'))
+    const afterText = inspectCounter(session)
+    assert.equal(afterText.silentSteps, 0)
+    assert.equal(afterText.awaitingFollowUp, false)
+    assert.equal(afterText.lastVisibleTextAt, now)
+
+    const later = []
+    for (let i = 0; i < 8; i += 1) {
+      handleSessionEvent(session, assistantEvent(1, toolCallOnly(), `after-text-${i}`))
+      const taken = takeReminder(counterOf(session), config)
+      if (taken !== null) later.push(taken)
+    }
+    assert.deepEqual(later, [])
+  })
+
+  it('triggers on elapsed silence time after at least one silent step', () => {
+    writeConfig({
+      reasoningSteps: 4,
+      maxSilentMs: 90000,
+      maxPerTurn: 3,
+      minTurnsBetweenReminders: 1,
+    })
+    const session = createSession()
+    const config = getConfig()
+    counterOf(session)
+
+    now += 90000
+    assert.equal(takeReminder(counterOf(session), config), null)
+
+    handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'time-1'))
+    assert.equal(inspectCounter(session).silentSteps, 1)
+    assert.equal(takeReminder(counterOf(session), config), 1)
+    assert.equal(inspectCounter(session).reminders, 1)
+
+    const later = createSession()
+    handleSessionEvent(later, assistantEvent(1, toolCallOnly(), 'time-2'))
+    assert.equal(takeReminder(counterOf(later), config), null)
+    now += 90000
+    assert.equal(takeReminder(counterOf(later), config), 1)
+  })
+})
+
 describe('defaults, prompt, and config', () => {
   it('defaults reasoningSteps to 4 and keeps the config key backward compatible', () => {
     writeConfig({})
     assert.equal(DEFAULTS.reasoningSteps, 4)
+    assert.equal(DEFAULTS.maxPerTurn, 3)
+    assert.equal(DEFAULTS.maxSilentMs, 90000)
     assert.equal(getConfig().reasoningSteps, 4)
     writeConfig({ reasoningSteps: 6 })
     assert.equal(getConfig().reasoningSteps, 6)
@@ -423,13 +672,55 @@ describe('defaults, prompt, and config', () => {
     assert.equal(getConfig().reminder, false)
   })
 
+  it('rejects invalid numeric config values instead of coercing them', () => {
+    writeConfig({
+      reasoningSteps: 0.5,
+      maxPerTurn: null,
+      minTurnsBetweenReminders: -1,
+      maxSilentMs: '90000',
+      repeatAfterSteps: true,
+    })
+    const config = getConfig()
+    assert.equal(config.reasoningSteps, DEFAULTS.reasoningSteps)
+    assert.equal(config.maxPerTurn, DEFAULTS.maxPerTurn)
+    assert.equal(config.minTurnsBetweenReminders, DEFAULTS.minTurnsBetweenReminders)
+    assert.equal(config.maxSilentMs, DEFAULTS.maxSilentMs)
+    assert.equal(config.repeatAfterSteps, DEFAULTS.repeatAfterSteps)
+
+    writeConfig({ reasoningSteps: 6 })
+    process.env.DSH_NARRATION_REASONING_STEPS = '0.5'
+    assert.equal(getConfig().reasoningSteps, 6)
+    process.env.DSH_NARRATION_REASONING_STEPS = '4.0'
+    assert.equal(getConfig().reasoningSteps, 6)
+    process.env.DSH_NARRATION_REASONING_STEPS = ''
+    assert.equal(getConfig().reasoningSteps, 6)
+  })
+
+  it('keeps the last valid config when hot-reload JSON is broken', () => {
+    const path = writeConfig({ reasoningSteps: 6, maxPerTurn: 2 })
+    assert.equal(getConfig().reasoningSteps, 6)
+    assert.equal(getConfig().maxPerTurn, 2)
+
+    writeRawConfig(path, '{ "reasoningSteps": ', Date.now() + 2000)
+    assert.equal(getConfig().reasoningSteps, 6)
+    assert.equal(getConfig().maxPerTurn, 2)
+
+    unlinkSync(path)
+    assert.equal(getConfig().reasoningSteps, DEFAULTS.reasoningSteps)
+    assert.equal(getConfig().maxPerTurn, DEFAULTS.maxPerTurn)
+  })
+
   it('uses a concise milestone prompt without the generic answer-style section', () => {
     assert.equal(NARRATION_TEXT.includes('### 回答本身'), false)
     assert.equal(NARRATION_TEXT.includes('没有就是不合格'), false)
     assert.equal(NARRATION_TEXT.includes('每条消息都要有人话'), false)
+    assert.equal(NARRATION_TEXT.includes('不请示'), false)
     assert.match(NARRATION_TEXT, /按里程碑说人话/)
     assert.match(NARRATION_TEXT, /compacted-summary/)
-    assert.ok(NARRATION_TEXT.length < 700)
+    assert.match(NARRATION_TEXT, /用户确认/)
+    assert.match(NARRATION_TEXT, /安全规则/)
+    assert.match(NARRATION_TEXT, /语言偏好/)
+    assert.ok(NARRATION_TEXT.length < 900)
   })
 
   it('registers a constant system prompt section', () => {

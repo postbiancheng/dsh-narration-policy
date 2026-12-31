@@ -1,0 +1,3 @@
+- insert:
+    - id: narration-host-probe
+      name: dsh-narration-host-probe

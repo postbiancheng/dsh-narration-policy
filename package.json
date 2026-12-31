@@ -1,12 +1,13 @@
 {
   "name": "dsh-narration-policy",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Optimized DeepSeek Harness narration-policy plugin, based on hentai-joshu/dsh-narration-policy",
   "type": "module",
   "license": "MIT",
   "main": "index.js",
   "exports": {
-    ".": "./index.js"
+    ".": "./index.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -15,7 +16,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.4.0-rc.2 || ^0.4.1-alpha.1"
   },
   "scripts": {
     "test": "node --test"

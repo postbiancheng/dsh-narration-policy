@@ -16,6 +16,7 @@ import {
   isCompactionSignal,
   isSilentStep,
   isWorkspaceEnabled,
+  workspacePathOf,
   resetClock,
   resetConfigCache,
   resetReminderCooldown,
@@ -25,6 +26,7 @@ import {
 
 const ORIGINAL_ENV = {
   DSH_NARRATION_CONFIG: process.env.DSH_NARRATION_CONFIG,
+  DSH_HOME: process.env.DSH_HOME,
   DSH_NARRATION_REASONING_STEPS: process.env.DSH_NARRATION_REASONING_STEPS,
   DSH_NARRATION_REMINDER: process.env.DSH_NARRATION_REMINDER,
 }
@@ -816,5 +818,90 @@ describe('defaults, prompt, and config', () => {
     assert.equal(ctx.sections.length, 1)
     assert.equal(ctx.sections[0].name, 'narration-policy')
     assert.equal(ctx.sections[0].text, NARRATION_TEXT)
+  })
+})
+
+describe('DSH 0.4 compatibility', () => {
+  it('prefers the effective projected directory instead of the original session header', () => {
+    const session = createSession({ header: { cwd: '/old/root' } })
+    const workingDirectory = { get: () => '/new/worktree', host: () => undefined }
+    const config = { ...DEFAULTS, enabledWorkspaces: ['/new'], unknownWorkspacePolicy: 'deny' }
+    assert.equal(workspacePathOf(session, workingDirectory), '/new/worktree')
+    assert.equal(isWorkspaceEnabled(session, config, workingDirectory), true)
+    assert.equal(isWorkspaceEnabled(session, config), false)
+    assert.equal(workspacePathOf(session, { get() { throw Error('unavailable') } }), '/old/root')
+  })
+
+  it('uses the selected execution host directory, not the local original project', () => {
+    const session = createSession({ header: { cwd: '/local/root' } })
+    const workingDirectory = { get: () => '/local/worktree', host: () => ({ id: 'fixture', cwd: '/remote/project' }) }
+    assert.equal(workspacePathOf(session, workingDirectory), '/remote/project')
+    assert.equal(isWorkspaceEnabled(session, { ...DEFAULTS, disabledWorkspaces: ['/remote'] }, workingDirectory), false)
+  })
+
+  it('drops stale silence when moving into a disabled worktree and counts fresh after returning', async () => {
+    writeConfig({ reasoningSteps: 2, disabledWorkspaces: ['/disabled'] })
+    const ctx = createCtx()
+    let cwd = '/enabled'
+    ctx.workingDirectory = { get: () => cwd }
+    apply(ctx)
+    const session = createSession({ header: { cwd: '/original' } })
+    ctx.hooks['session/event'](session, assistantEvent(1, toolCallOnly(), 'old'))
+    cwd = '/disabled'
+    ctx.hooks['session/event'](session, assistantEvent(1, toolCallOnly(), 'disabled'))
+    cwd = '/enabled'
+    ctx.hooks['session/event'](session, assistantEvent(1, toolCallOnly(), 'new'))
+    assert.equal(inspectCounter(session).silentSteps, 1)
+  })
+
+  it('uses DSH_HOME config in a separate host without reading the normal user profile', () => {
+    delete process.env.DSH_NARRATION_CONFIG
+    process.env.DSH_HOME = tempDir
+    writeFileSync(join(tempDir, 'narration-policy.json'), JSON.stringify({ reasoningSteps: 7 }))
+    resetConfigCache()
+    assert.equal(getConfig().reasoningSteps, 7)
+  })
+
+  it('skips cancelled callbacks without consuming reminder quota', async () => {
+    writeConfig({ reasoningSteps: 1 })
+    const ctx = createCtx()
+    apply(ctx)
+    const session = createSession()
+    handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'silent'))
+    const agent = { session }
+    const signal = AbortSignal.abort()
+    const post = await ctx.hooks['tools/post-execute']({agent, signal}, {}, async () => ({additionalContexts: []}))
+    const pre = await ctx.hooks['agent/pre-step']({agent, turn: 1, signal}, async () => ({kind:'enter', messages: []}))
+    assert.deepEqual(post.additionalContexts, [])
+    assert.deepEqual(pre.messages, [])
+    assert.equal(inspectCounter(session).reminders, 0)
+  })
+
+  it('records turn/start for the wall-clock silence baseline before the first assistant message', () => {
+    const session = createSession()
+    const counter = counterOf(session)
+    now += 100000
+    handleSessionEvent(session, { type: 'turn/start', data: { turn: 1 } })
+    now += 1000
+    handleSessionEvent(session, assistantEvent(1, toolCallOnly(), 'first'))
+    assert.equal(counter.turnStartedAt, now - 1000)
+    assert.equal(takeReminder(counter, DEFAULTS), null)
+  })
+
+  it('registers a read-only status command showing active configuration and count', () => {
+    writeConfig({ reasoningSteps: 5 })
+    const ctx = createCtx()
+    let command
+    ctx.commands = { register: spec => command = spec }
+    ctx.workingDirectory = { get: () => '/effective/worktree' }
+    apply(ctx)
+    const agent = { session: createSession() }
+    const result = command.handler({agent, rawInput: 'status'})
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /v1\.7\.2 已加载/)
+    assert.match(result.text, /动态提醒：启用/)
+    assert.match(result.text, /\/effective\/worktree/)
+    assert.match(result.text, /阈值：5 步/)
+    assert.equal(command.handler({agent, rawInput: 'nope'}).kind, 'error')
   })
 })

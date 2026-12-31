@@ -90,7 +90,7 @@ let configCache = {
 }
 
 function configPath() {
-  return process.env.DSH_NARRATION_CONFIG ?? join(homedir(), '.dsh', 'narration-policy.json')
+  return process.env.DSH_NARRATION_CONFIG ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'narration-policy.json')
 }
 
 function parseJsonInteger(value, fallback, min) {
@@ -300,8 +300,19 @@ function firstNonEmptyString(...values) {
   return undefined
 }
 
-export function workspacePathOf(session) {
+export function workspacePathOf(session, workingDirectory) {
   if (session == null || typeof session !== 'object') return undefined
+  // DSH 0.4 workspace identity is separate from its effective directory.
+  // header.cwd is the original project and can be stale after a worktree move.
+  try {
+    if (workingDirectory) {
+      const host = workingDirectory.host?.(session)
+      const actual = firstNonEmptyString(host?.cwd, workingDirectory.get?.(session))
+      if (actual) return actual
+    }
+  } catch {
+    // Legacy/custom profiles may not expose the projected working directory.
+  }
   const meta = session.meta
   const header = session.header
   return firstNonEmptyString(
@@ -337,8 +348,8 @@ export function pathMatchesPrefix(workspace, prefix) {
   return ws.startsWith(boundary)
 }
 
-export function isWorkspaceEnabled(session, config = getConfig()) {
-  const workspace = workspacePathOf(session)
+export function isWorkspaceEnabled(session, config = getConfig(), workingDirectory) {
+  const workspace = workspacePathOf(session, workingDirectory)
   const disabled = Array.isArray(config?.disabledWorkspaces) ? config.disabledWorkspaces : []
   const enabled = Array.isArray(config?.enabledWorkspaces) ? config.enabledWorkspaces : []
   if (workspace === undefined) {
@@ -389,10 +400,14 @@ export function isTopLevel(session) {
   return true
 }
 
-export function sessionEligible(session, config = getConfig()) {
-  if (session === undefined) return false
-  if (!isTopLevel(session)) return false
-  return isWorkspaceEnabled(session, config)
+export function sessionEligible(session, config = getConfig(), workingDirectory) {
+  if (session == null || typeof session !== 'object') return false
+  if (!isTopLevel(session) || !isWorkspaceEnabled(session, config, workingDirectory)) {
+    // Never carry a partially counted silent streak out of a disabled workspace.
+    sessions.delete(session)
+    return false
+  }
+  return true
 }
 
 function followUpReady(counter, config) {
@@ -613,9 +628,13 @@ function messageIdOf(event) {
   )
 }
 
-export function handleSessionEvent(session, event, config = getConfig()) {
-  if (!sessionEligible(session, config)) return
+export function handleSessionEvent(session, event, config = getConfig(), workingDirectory) {
+  if (!sessionEligible(session, config, workingDirectory)) return
   const counter = counterOf(session)
+  if (event?.type === 'turn/start') {
+    applyTurn(counter, event.data?.turn)
+    return
+  }
 
   if (isCompactionStart(event) && !isUserOriginEvent(event)) {
     noteCompactionStart(counter, event)
@@ -665,6 +684,38 @@ function denyDecision(steps) {
 }
 
 export function apply(ctx) {
+  // Optional lookup preserves minimal/custom profiles without these services.
+  const service = (name) => ctx.get?.(name) ?? ctx[name]
+  const workingDirectory = () => service('workingDirectory')
+  const eligible = (session, config) => sessionEligible(session, config, workingDirectory())
+  const commandRegistry = service('commands')
+  if (typeof commandRegistry?.register === 'function') {
+    commandRegistry.register({
+      name: 'narration-policy',
+      definitionId: 'dsh-narration-policy/status',
+      description: '查看过程汇报插件的加载状态、配置及当前会话计数',
+      input: { hint: '[status]' },
+      handler: ({ agent, rawInput = '' }) => {
+        if (rawInput.trim() && rawInput.trim() !== 'status') {
+          return { kind: 'error', text: '用法：/narration-policy status' }
+        }
+        const config = getConfig()
+        const session = sessionOf(agent)
+        const active = config.reminder && eligible(session, config)
+        const state = session && typeof session === 'object' ? inspectCounter(session) : null
+        return {
+          kind: 'success',
+          text: [
+            'narration-policy v1.7.2 已加载；静态里程碑汇报规则已注册。',
+            `当前会话动态提醒：${active ? '启用' : '关闭'}；模式：${config.mode}`,
+            `当前工作目录：${workspacePathOf(session, workingDirectory()) ?? '未知'}`,
+            `阈值：${config.reasoningSteps} 步 / ${config.maxSilentMs} ms；每轮上限：${config.maxPerTurn || '不限'}`,
+            `本轮：连续沉默 ${state?.silentSteps ?? 0} 步，已提醒 ${state?.reminders ?? 0} 次。`,
+          ].join('\n'),
+        }
+      },
+    })
+  }
   ctx.effect(
     () => ctx.systemPrompt.section({ name: SECTION_NAME, order: SECTION_ORDER, text: NARRATION_TEXT }),
     'narration-policy.section()',
@@ -672,7 +723,7 @@ export function apply(ctx) {
 
   ctx.on('session/event', (session, event) => {
     try {
-      handleSessionEvent(session, event)
+      handleSessionEvent(session, event, getConfig(), workingDirectory())
     } catch (error) {
       console.warn('[narration-policy] session/event failed:', error)
     }
@@ -683,10 +734,10 @@ export function apply(ctx) {
     const decision = await next()
     try {
       const config = getConfig()
-      if (!config.reminder || config.mode !== 'deny') return decision
+      if (!config.reminder || config.mode !== 'deny' || exec?.signal?.aborted) return decision
       if (decision?.kind !== 'allow') return decision
       const session = sessionOf(exec?.agent)
-      if (!sessionEligible(session, config)) return decision
+      if (!eligible(session, config)) return decision
       const counter = counterOf(session)
       if (denyBatchActive(counter)) return denyDecision(counter.denyBatchSteps)
       const steps = takeReminder(counter, config)
@@ -704,9 +755,9 @@ export function apply(ctx) {
     const downstream = await next()
     try {
       const config = getConfig()
-      if (!config.reminder || config.mode !== 'context') return downstream
+      if (!config.reminder || config.mode !== 'context' || exec?.signal?.aborted) return downstream
       const session = sessionOf(exec?.agent)
-      if (!sessionEligible(session, config)) return downstream
+      if (!eligible(session, config)) return downstream
       const counter = counterOf(session)
       const steps = takeReminder(counter, config)
       if (steps === null) return downstream
@@ -724,10 +775,10 @@ export function apply(ctx) {
     const decision = await next()
     try {
       const config = getConfig()
-      if (!config.reminder || config.mode !== 'context') return decision
+      if (!config.reminder || config.mode !== 'context' || payload?.signal?.aborted) return decision
       if (decision?.kind !== 'enter') return decision
       const session = sessionOf(payload?.agent)
-      if (!sessionEligible(session, config)) return decision
+      if (!eligible(session, config)) return decision
       const counter = counterOf(session)
       // pre-step 比 session/event 更早看到新回合，这里先把回合对账做掉，
       // 免得把上一回合的沉默算到新回合头上。缺失 turn 时不对账。

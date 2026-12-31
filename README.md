@@ -4,7 +4,7 @@
 
 本仓库是基于 MIT 许可上游 [hentai-joshu/dsh-narration-policy](https://github.com/hentai-joshu/dsh-narration-policy) 的优化版本。`LICENSE` 保留原版权声明，并注明本仓库的修改。
 
-当前版本：**1.7.1**。运行时零依赖，只用 Node 内置模块；不引入额外模型调用。
+当前版本：**1.7.2**。运行时零依赖，只用 Node 内置模块；不引入额外模型调用。
 
 ## 相对上游的优化
 
@@ -26,6 +26,9 @@
 6. **v1.7.1：空闲时间不计入任务沉默，提醒间隔全局生效**  
    每个会话记录 `turnStartedAt`。按时长判断沉默时，以 `turnStartedAt` 与 `lastVisibleTextAt` 的较晚值为起点，回合之间的空闲不会让新回合第 1 步立刻触发提醒。`minReminderIntervalMs` 在 `lastReminderAt` 已设置时对步数触发和时长触发都生效，不再只限制 `awaitingFollowUp` 期间的补提醒。
 
+7. **v1.7.2：新版 DSH 0.4 工作区及生命周期兼容**
+   优先读取宿主 `workingDirectory` 投影中的实际目录（包含执行主机路径），避免迁移工作区或 worktree 后仍使用旧目录匹配；继续兼容旧版 Session 字段。进入禁用目录后清空旧沉默计数；取消中的工具或步骤不消耗提醒额度；turn/start 记录真实轮次开始。配置优先读取 `DSH_NARRATION_CONFIG`，其次是 `DSH_HOME/narration-policy.json`，未设置 DSH_HOME 时保持原位置。新增 `/narration-policy status`，不调用模型即可检查插件是否加载、当前有效目录、动态提醒开关及本轮计数。
+
 其余行为：按 mtime 热加载配置、环境变量覆盖、所有钩子 try/catch 失败放行。配置文件热更新失败时保留上一次有效配置；只有文件被删除才回落到默认值。
 
 ## 两层，都只做加法
@@ -45,7 +48,7 @@
 
 ## 配置
 
-可选文件 `~/.dsh/narration-policy.json`：
+可选文件 `$DSH_HOME/narration-policy.json`（未设置 DSH_HOME 时为 `~/.dsh/narration-policy.json`）：
 
 ```json
 {
@@ -91,7 +94,22 @@
 ## 支持的版本
 
 - Node.js **22+**（使用 `node:test`；CI 在 Node 22 上执行 `node --test`）。
-- DeepSeek Harness 宿主需提供 `systemPrompt.section`，以及 `session/event`、`agent/pre-step`、`tools/pre-execute`、`tools/post-execute`。本版本的自动化测试覆盖这些钩子的模拟调用；真实 Web / Desktop 宿主上的 notice 渲染、静态提示缓存和子代理行为仍建议在目标环境里再验一次。
+- DeepSeek Harness 宿主需提供 `systemPrompt.section`，以及 `session/event`、`agent/pre-step`、`tools/pre-execute`、`tools/post-execute`。DSH **0.4.0-rc.2、0.4.1-alpha.1** 已分别在官方 Desktop 内置 CLI 和使用 pnpm 安装的官方 alpha CLI 真实 Headless 宿主中验证 Native 与 PTC 两种工具模式，不调用外部模型。版本要求从本轮实际验证的 0.4 系列起，旧宿主可继续使用 v1.7.1。真实客户端的视觉渲染及实际模型是否遵从汇报指令仍需目标会话确认。
+
+### 新版宿主不生效时
+
+1. 在 DSH 插件管理中检查是否仍安装并启用了 `dsh-narration-policy`；升级、更换 profile 或重新安装宿主可能导致插件不在当前 profile。不要仅凭 GitHub 仓库存在判断已经生效。
+2. 在会话中执行 `/narration-policy status`，确认显示 1.7.2、实际工作目录以及动态提醒是否启用。命令不存在表示当前宿主尚未挂载此插件，或宿主没有命令服务；先确认加载及 profile。
+3. 使用长任务测试，至少经过 4 个没有可见正文的工具步骤。提醒只影响模型的下一步上下文，不会强制出现在普通用户消息或单独启动模型调用；如果模型主动汇报，沉默计数会正常清零。
+
+### 运行真实宿主回归
+
+```bash
+npm test
+bash scripts/host-smoke.sh
+```
+
+后者需要本机官方 macOS Desktop 内置 DSH CLI；也可传入 CLI 和其对应 `dsh-llm/lib/index.js` 绝对路径。测试使用独立临时 DSH_HOME、确定性假模型和只读命令，不读取或修改实际 Desktop profile，不使用 API Key。
 
 ## 安装（macOS）
 

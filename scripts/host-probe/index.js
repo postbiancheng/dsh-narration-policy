@@ -52,7 +52,7 @@ export function apply(ctx) {
         const agent = ctx.agents.get(opts.sessionId)
         ensure(agent,'missing real agent handle')
         const status = (await ctx.commands.execute(agent,'/narration-policy status',[],opts.signal))?.result
-        ensure(status?.kind === 'success' && status.text.includes('v1.7.2 已加载'), 'status command unavailable')
+        ensure(status?.kind === 'success' && status.text.includes(`v${process.env.DSH_NARRATION_EXPECTED_VERSION} 已加载`), 'status command unavailable')
         ensure(status.text.includes(ctx.workingDirectory.get(agent.session)), 'status does not read current directory')
         ensure(status.text.includes(scenario==='disabled'?'动态提醒：关闭':'动态提醒：启用'), 'status eligibility mismatch')
         ensure((opts.tools??[]).some(t=>t.name===(ptc?'run_code':'bash')), 'actual tool unavailable')

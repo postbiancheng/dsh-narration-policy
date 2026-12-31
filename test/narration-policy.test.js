@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync, unlinkSync, utimesSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, unlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -898,7 +898,7 @@ describe('DSH 0.4 compatibility', () => {
     const agent = { session: createSession() }
     const result = command.handler({agent, rawInput: 'status'})
     assert.equal(result.kind, 'success')
-    assert.match(result.text, /v1\.7\.2 已加载/)
+    assert.ok(result.text.includes(`v${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version} 已加载`))
     assert.match(result.text, /动态提醒：启用/)
     assert.match(result.text, /\/effective\/worktree/)
     assert.match(result.text, /阈值：5 步/)

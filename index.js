@@ -21,6 +21,7 @@ import { join, resolve, sep } from 'node:path'
 export const name = 'narration-policy'
 export const inject = ['systemPrompt']
 
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const SECTION_NAME = 'narration-policy'
 const SECTION_ORDER = 9000
 const MESSAGE_ID_LIMIT = 256
@@ -706,7 +707,7 @@ export function apply(ctx) {
         return {
           kind: 'success',
           text: [
-            'narration-policy v1.7.2 已加载；静态里程碑汇报规则已注册。',
+            `narration-policy v${PACKAGE_VERSION} 已加载；静态里程碑汇报规则已注册。`,
             `当前会话动态提醒：${active ? '启用' : '关闭'}；模式：${config.mode}`,
             `当前工作目录：${workspacePathOf(session, workingDirectory()) ?? '未知'}`,
             `阈值：${config.reasoningSteps} 步 / ${config.maxSilentMs} ms；每轮上限：${config.maxPerTurn || '不限'}`,

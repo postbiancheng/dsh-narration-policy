@@ -113,7 +113,7 @@ bash scripts/host-smoke.sh
 
 ## 安装（macOS）
 
-正式包名为 `@postbiancheng/dsh-narration-policy`。从 npm 安装后，DSH「我的插件」可以检查并更新版本。旧版无 scope 包使用同一组件 ID；从旧 Git 或本地包迁移时，先停用并卸载旧包，再安装 scoped 包，避免重复加载。原配置 `~/.dsh/narration-policy.json` 保持不变。
+正式包名为 `@postbiancheng/dsh-narration-policy`。从 npm 安装后，DSH「我的插件」可以检查并更新版本。旧版无 scope 包使用同一组件 ID；从旧 Git 或本地包迁移时，先停用并卸载旧包，再安装 scoped 包，避免重复加载。原配置 `~/.dsh/narration-policy.json` 保持不变。安装后运行 `/narration-policy status` 可核对运行时实际版本；从「我的插件」刷新后，详情页可直接更新 npm 新版。
 
 ### Web
 

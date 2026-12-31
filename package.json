@@ -1,6 +1,6 @@
 {
   "name": "@postbiancheng/dsh-narration-policy",
-  "version": "1.7.3",
+  "version": "1.7.4",
   "description": "Optimized DeepSeek Harness narration-policy plugin, based on hentai-joshu/dsh-narration-policy",
   "type": "module",
   "license": "MIT",

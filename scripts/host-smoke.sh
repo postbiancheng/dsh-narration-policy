@@ -8,6 +8,7 @@ temp="$(mktemp -d "${TMPDIR:-/tmp}/dsh-narration-smoke.XXXXXX")"
 temp="$(cd "$temp" && pwd -P)"
 trap 'rm -rf -- "$temp"' EXIT
 export DSH_HOME="$temp/home" DSH_NARRATION_LLM="$llm"
+export DSH_NARRATION_EXPECTED_VERSION="$(node -p 'require(process.argv[1]).version' "$root/package.json")"
 unset DSH_NARRATION_CONFIG DSH_NARRATION_REASONING_STEPS DSH_NARRATION_REMINDER
 mkdir -p "$temp/work" "$DSH_HOME"
 "$cli" --version

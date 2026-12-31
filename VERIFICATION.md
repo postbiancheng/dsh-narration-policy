@@ -26,3 +26,9 @@
 
 - 修复状态命令硬编码 1.7.2 的问题，从本包 manifest 读取版本；测试和真实宿主 fixture 随包版本动态校验。
 - 51 项测试通过；打包产物白名单 5 文件；macOS RC.2 Native/PTC 六场景全部通过。
+
+## v1.7.5 插件展示名
+
+- 保持 npm 包身份不变，添加 DSH locale/en.json、zh.json 的 meta 标题和描述，并将它们加入 npm 发布白名单。
+- 52 项本地测试通过；真实 Desktop 0.4.0-rc.2 Native/PTC 六场景全通过。
+- 从打包归档调用该宿主的 readPluginMeta 实测：中文标题「叙述策略」，英文标题「Narration Policy」。不改变技术包名或插件配置。

@@ -1,19 +1,21 @@
 {
   "name": "@postbiancheng/dsh-narration-policy",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "Optimized DeepSeek Harness narration-policy plugin, based on hentai-joshu/dsh-narration-policy",
   "type": "module",
   "license": "MIT",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "locale"
   ],
   "engines": {
     "node": ">=22",

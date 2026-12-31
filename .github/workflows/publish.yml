@@ -37,7 +37,7 @@ jobs:
             import fs from "node:fs";
             const [archive] = JSON.parse(fs.readFileSync(0,"utf8"));
             const actual = archive.files.map(f=>f.path).sort();
-            const allowed = ["LICENSE","README.md","cordis.patch.yml","index.js","package.json"];
+            const allowed = ["LICENSE","README.md","cordis.patch.yml","index.js","locale/en.json","locale/zh.json","package.json"];
             if (JSON.stringify(actual)!==JSON.stringify(allowed)) throw Error("Unexpected package contents: "+actual);
           '
       - name: Validate immutable version and registry state

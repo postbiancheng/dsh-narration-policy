@@ -113,7 +113,7 @@ bash scripts/host-smoke.sh
 
 ## 安装（macOS）
 
-包名是 `dsh-narration-policy`，`cordis.patch.yml` 按这个名字加载，因此 GitHub 安装和本地 `link:` 都能对上。
+正式包名为 `@postbiancheng/dsh-narration-policy`。从 npm 安装后，DSH「我的插件」可以检查并更新版本。旧版无 scope 包使用同一组件 ID；从旧 Git 或本地包迁移时，先停用并卸载旧包，再安装 scoped 包，避免重复加载。原配置 `~/.dsh/narration-policy.json` 保持不变。
 
 ### Web
 
@@ -123,10 +123,10 @@ bash scripts/host-smoke.sh
 npm install -g @deepseek-ai/dsh
 ```
 
-从 GitHub 装进 Web profile：
+从 npm 装进 Web profile：
 
 ```bash
-dsh plugin --profile web add github:postbiancheng/dsh-narration-policy
+dsh plugin --profile web add @postbiancheng/dsh-narration-policy
 ```
 
 本地开发可用路径或 `link:`：
@@ -152,13 +152,13 @@ dsh --profile web --dump-config | grep narration-policy
 官方 Desktop 使用独立 profile `~/.dsh/profiles/desktop`，插件走应用内 **Plugins** 页（自带 pnpm，不必先装 Node）。在 Plugins 页添加：
 
 ```text
-github:postbiancheng/dsh-narration-policy
+@postbiancheng/dsh-narration-policy
 ```
 
 或选择本地目录。装完后重启 Desktop。若你的 Desktop 构建允许 CLI 管理 desktop profile，也可以：
 
 ```bash
-dsh plugin --profile desktop add github:postbiancheng/dsh-narration-policy
+dsh plugin --profile desktop add @postbiancheng/dsh-narration-policy
 ```
 
 配置文件始终是 `~/.dsh/narration-policy.json`，Web 与 Desktop 共用。
@@ -166,7 +166,7 @@ dsh plugin --profile desktop add github:postbiancheng/dsh-narration-policy
 ## 卸载
 
 ```bash
-dsh plugin --profile web remove dsh-narration-policy
+dsh plugin --profile web remove @postbiancheng/dsh-narration-policy
 ```
 
 Desktop 在 Plugins 页移除后重启即可。只想关掉提醒、保留静态提示时，把配置写成 `{ "reminder": false }`。
@@ -178,6 +178,10 @@ node --test
 ```
 
 覆盖沉默计数、回合守卫、冷却与压缩去重、工作区过滤、`context` / `deny`、长任务补提醒、按时长触发、空闲回合基线、全局提醒间隔、消息 ID 去重、并行 deny 批次、钩子协同，以及严格配置校验。GitHub Actions 会在 push 和 pull request 时用 Node 22 跑同一套测试。
+
+## 自动发布
+
+GitHub Actions 在 main push、正式发布 Release 或手动触发时运行测试并检查 npm 已有版本。仅在显式提升版本且校验通过后发布；已存在版本不覆盖。通过 npm Trusted Publishing (OIDC) 绑定本仓库的 `publish.yml`，无需长期发布 Token。首次发布由维护者交互授权。
 
 ## 许可
 

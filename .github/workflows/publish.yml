@@ -1,0 +1,52 @@
+name: Publish npm
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: narration-policy-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'postbiancheng/dsh-narration-policy' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Test package
+        run: npm test
+      - name: Verify release archive allowlist
+        run: |
+          npm pack --dry-run --json --ignore-scripts | node --input-type=module -e '
+            import fs from "node:fs";
+            const [archive] = JSON.parse(fs.readFileSync(0,"utf8"));
+            const actual = archive.files.map(f=>f.path).sort();
+            const allowed = ["LICENSE","README.md","cordis.patch.yml","index.js","package.json"];
+            if (JSON.stringify(actual)!==JSON.stringify(allowed)) throw Error("Unexpected package contents: "+actual);
+          '
+      - name: Validate immutable version and registry state
+        id: release
+        run: node scripts/npm-release.mjs
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+      - name: Publish to npm via OIDC
+        if: steps.release.outputs.publish == 'true'
+        run: npm publish --access public --tag "${TAG}" --ignore-scripts
+        env:
+          TAG: ${{ steps.release.outputs.tag }}

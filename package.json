@@ -1,6 +1,6 @@
 {
-  "name": "dsh-narration-policy",
-  "version": "1.7.2",
+  "name": "@postbiancheng/dsh-narration-policy",
+  "version": "1.7.3",
   "description": "Optimized DeepSeek Harness narration-policy plugin, based on hentai-joshu/dsh-narration-policy",
   "type": "module",
   "license": "MIT",
@@ -26,5 +26,13 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/postbiancheng/dsh-narration-policy.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
   }
 }

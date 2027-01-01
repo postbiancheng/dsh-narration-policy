@@ -30,16 +30,23 @@ for mode in native ptc; do
 - id: tool-registry-ptc
   disabled: $ptc
 EOF
-  for scenario in long visible disabled; do
+  for scenario in long visible disabled rolling proactive; do
     export DSH_NARRATION_CASE="$scenario"
+    export DSH_NARRATION_FIXTURE_PLUGIN="$DSH_HOME/profiles/narration-smoke/node_modules/@postbiancheng/dsh-narration-policy/index.js"
     dir="$temp/work/$scenario"
     mkdir -p "$dir"
     if [[ "$scenario" = disabled ]]; then
       printf '{"disabledWorkspaces":["%s"]}' "$dir" > "$DSH_HOME/narration-policy.json"
       expected=0; tools=6
     elif [[ "$scenario" = long ]]; then
-      printf '{}' > "$DSH_HOME/narration-policy.json"
+      printf '{"maxPerTurn":3}' > "$DSH_HOME/narration-policy.json"
       expected=3; tools=16
+    elif [[ "$scenario" = rolling ]]; then
+      printf '{}' > "$DSH_HOME/narration-policy.json"
+      expected=6; tools=32
+    elif [[ "$scenario" = proactive ]]; then
+      printf '{}' > "$DSH_HOME/narration-policy.json"
+      expected=0; tools=12
     else
       printf '{}' > "$DSH_HOME/narration-policy.json"
       expected=1; tools=8
@@ -49,6 +56,9 @@ EOF
       cat "$log"; tail -6 "$output"; exit 1
     fi
     grep -q '^FIXTURE_STATUS_OK$' "$log"
+    if [[ "$scenario" = proactive ]]; then
+      test "$(grep -c '^FIXTURE_VISIBLE_PROGRESS$' "$log" || true)" = 4
+    fi
     test "$(grep -c '^FIXTURE_NOTICE ' "$log" || true)" = "$expected"
     test "$(grep -c '"type":"tool_result".*"status":"completed"' "$output")" = "$tools"
     grep -q '"type":"final".*"kind":"completed"' "$output"

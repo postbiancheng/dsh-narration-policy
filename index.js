@@ -37,8 +37,9 @@ export const NARRATION_TEXT = `## 过程汇报（Preamble）
 - 发现：每当读到影响任务的有效发现、排除一种可能、定位原因或确认关键差异，就主动告诉用户已确认什么、接下来如何推进；即使整个阶段尚未完成也可以说。
 - 行动：从排查转入修改、改变方案、开始较长构建或验证时，用一两句说明将做什么以及相关理由。
 - 验证：拿到实际结果就同步，比如已通过哪些检查、还有什么未验证。遇到阻塞、失败或需要用户决策时及时说明影响，不把猜测说成成功。
-- 持续执行：长任务经过多个工具批次时，不要攒到最后。若暂时没有新结论，只说明真实的已知进展或待核验事项；连续重复的读取和搜索无需逐步解说。
-- 将简短的用户可见文字放在下一次工具调用之前，和工具调用写在同一条消息里，随后继续做事，不因汇报而停下来等待用户。
+- 长工具：预期耗时的构建、浏览器验收、等待并行任务等，先交代目的与验收点；返回后先说实际结果或阻塞再继续，不把工具本身的状态当作结果。
+- 持续执行：即使都是短工具，连续几批或约 1–2 分钟也要找自然节点同步。不等阶段完成；没有新结论就说正在验证的具体问题，不重复搜索日志。
+- 用用户可见的 text 正文（不是 reasoning、工具描述或参数），放在下一次工具调用之前，和工具调用写在同一条消息里，随后继续做事，不因汇报而停下来等待用户。
 - 自然、具体、简短，不写「现在我来看看」这类空话，不复述工具参数或披露隐藏推理，不编造成果，不重复上次汇报。
 - 过程汇报规则不覆盖用户确认、安全规则、明确的任务要求和用户的语言偏好。需要授权时仍先询问。
 
@@ -58,7 +59,8 @@ export const DEFAULTS = {
   // 两次提醒之间至少隔几个回合。新回合若自身达到持续沉默阈值，不会被冷却饿死。
   minTurnsBetweenReminders: 3,
   // 距本轮开始或上次用户可见正文（取较晚者）超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。
-  // 回合之间的空闲时间不计入任务沉默。0 表示关闭按时长触发。提醒只在步骤/工具边界检查，不会为单个长工具调用另开定时器。
+  // 滚动 context 模式也检查已返回的带正文工具批次。回合间空闲及权限等待不计入沉默。
+  // 0 关闭按时长触发；只在步骤/工具边界检查，不为单个长工具另开定时器。
   maxSilentMs: 90000,
   // 发出提醒后若仍无可见正文，至少再沉默这么多步才允许补提醒。
   repeatAfterSteps: 4,
@@ -253,6 +255,13 @@ function createSessionState() {
     silentStepsAtLastReminder: 0,
     awaitingFollowUp: false,
     lastAssistantMessageId: null,
+    visibleToolIds: new Set(),
+    visibleToolCompleted: false,
+    visibleToolElapsedMs: 0,
+    pendingApprovals: new Set(),
+    approvalWaitSince: null,
+    approvalWaitMs: 0,
+    turnEnded: false,
     denyBatchKey: null,
     denyBatchSteps: 0,
     seenMessageIds: new Set(),
@@ -290,6 +299,10 @@ export function inspectCounter(session) {
     silentStepsAtLastReminder: counter.silentStepsAtLastReminder,
     awaitingFollowUp: counter.awaitingFollowUp,
     lastAssistantMessageId: counter.lastAssistantMessageId,
+    visibleToolCompleted: counter.visibleToolCompleted,
+    visibleToolElapsedMs: counter.visibleToolElapsedMs,
+    approvalWaitMs: counter.approvalWaitMs,
+    waitingForApproval: counter.pendingApprovals.size > 0,
     denyBatchKey: counter.denyBatchKey,
     denyBatchSteps: counter.denyBatchSteps,
   }
@@ -385,10 +398,21 @@ function silenceBaselineAt(counter, now) {
 }
 
 function elapsedSinceVisible(counter, now) {
-  return Math.max(0, now - silenceBaselineAt(counter, now))
+  const waiting = counter.approvalWaitSince == null ? 0 : Math.max(0, now - counter.approvalWaitSince)
+  return Math.max(0, now - silenceBaselineAt(counter, now) - (counter.approvalWaitMs ?? 0) - waiting)
+}
+
+// A text-bearing tool batch can consume minutes after its preamble. Check
+// only when its identified results have arrived, never while it is running.
+function visibleLongBoundary(counter, config) {
+  return rollingMode(config) && counter.silentSteps === 0 && counter.visibleToolCompleted
+    && !counter.awaitingFollowUp && config.maxSilentMs > 0
+    && counter.visibleToolElapsedMs >= config.maxSilentMs
 }
 
 export function isSilenceThresholdMet(counter, config, now = nowMs()) {
+  if (counter.turnEnded || counter.pendingApprovals?.size) return false
+  if (visibleLongBoundary(counter, config)) return true
   if (counter.silentSteps < 1) return false
   if (counter.silentSteps >= config.reasoningSteps) return true
   return config.maxSilentMs > 0 && elapsedSinceVisible(counter, now) >= config.maxSilentMs
@@ -404,7 +428,7 @@ export function turnsGateOpen(counter, config, now = nowMs()) {
   if (counter.turnIndex === counter.lastReminderTurnIndex) return true
   if (counter.turnIndex - counter.lastReminderTurnIndex >= config.minTurnsBetweenReminders) return true
   if (counter.silentSteps >= cooldownBypassSteps(config)) return true
-  return counter.silentSteps >= 1
+  return (counter.silentSteps >= 1 || visibleLongBoundary(counter, config))
     && config.maxSilentMs > 0
     && elapsedSinceVisible(counter, now) >= config.maxSilentMs
 }
@@ -540,6 +564,13 @@ export function applyTurn(counter, turn, now = nowMs()) {
     counter.awaitingFollowUp = false
     counter.silentStepsAtLastReminder = 0
     counter.lastAssistantMessageId = null
+    counter.visibleToolIds.clear()
+    counter.visibleToolCompleted = false
+    counter.visibleToolElapsedMs = 0
+    counter.pendingApprovals.clear()
+    counter.approvalWaitSince = null
+    counter.approvalWaitMs = 0
+    counter.turnEnded = false
     counter.turnStartedAt = now
     clearDenyBatch(counter)
     return true
@@ -548,7 +579,19 @@ export function applyTurn(counter, turn, now = nowMs()) {
 }
 
 export function recordAssistantStep(counter, blocks, now = nowMs()) {
+  counter.visibleToolIds.clear()
+  counter.visibleToolCompleted = false
+  counter.visibleToolElapsedMs = 0
   if (hasText(blocks)) {
+    // Only host-issued call IDs are tracked; neither arguments nor results
+    // are inspected or retained. Unknown IDs safely fall back to the old rule.
+    const calls = blocks.filter(block => block?.type === "tool-call")
+    if (calls.every(block => typeof block.id === "string" && block.id)
+      && new Set(calls.map(block => block.id)).size === calls.length) {
+      for (const block of calls) counter.visibleToolIds.add(block.id)
+    }
+    counter.approvalWaitMs = 0
+    counter.approvalWaitSince = counter.pendingApprovals.size ? now : null
     counter.silentSteps = 0
     counter.lastVisibleTextAt = now
     counter.unansweredReminders = 0
@@ -688,6 +731,50 @@ export function handleSessionEvent(session, event, config = getConfig(), working
     return
   }
 
+  if (event?.type === "turn/end") {
+    if (event.data?.turn === undefined || event.data.turn === counter.turn) {
+      counter.turnEnded = true
+      counter.visibleToolIds.clear()
+      counter.visibleToolCompleted = false
+      counter.visibleToolElapsedMs = 0
+      counter.pendingApprovals.clear()
+      counter.approvalWaitSince = null
+    }
+    return
+  }
+  if (counter.turnEnded && event?.type === "assistant/message" && event.data?.turn !== undefined
+    && event.data.turn !== counter.turn
+    && !(typeof event.data.turn === "number" && typeof counter.turn === "number" && event.data.turn < counter.turn)) {
+    applyTurn(counter, event.data.turn)
+  }
+  if (counter.turnEnded && !isCompactionStart(event) && !isCompactionCompletion(event)) return
+  // Approval waits are not active collaboration time. Multiple concurrent
+  // requests share a single pause interval; duplicates cannot extend it.
+  if (event?.type === "approval/asked") {
+    const id = event.data?.id
+    if (typeof id === "string" && id) {
+      if (!counter.pendingApprovals.size) counter.approvalWaitSince = nowMs()
+      counter.pendingApprovals.add(id)
+    }
+    return
+  }
+  if (event?.type === "approval/decided") {
+    if (counter.pendingApprovals.delete(event.data?.id) && !counter.pendingApprovals.size) {
+      counter.approvalWaitMs += Math.max(0, nowMs() - (counter.approvalWaitSince ?? nowMs()))
+      counter.approvalWaitSince = null
+    }
+    return
+  }
+  if (event?.type === "tool/result") {
+    if (event.data?.turn !== undefined && event.data.turn !== counter.turn) return
+    const id = event.data?.message?.toolCallId
+    if (counter.visibleToolIds.delete(id) && !counter.visibleToolIds.size) {
+      counter.visibleToolCompleted = true
+      counter.visibleToolElapsedMs = elapsedSinceVisible(counter, nowMs())
+    }
+    return
+  }
+
   if (isCompactionStart(event) && !isUserOriginEvent(event)) {
     noteCompactionStart(counter, event)
   } else if (isCompactionCompletion(event)) {
@@ -715,19 +802,25 @@ export function handleSessionEvent(session, event, config = getConfig(), working
 
 /* ---------- 提醒消息 ---------- */
 
-export function nudgeText(steps) {
-  return `过程汇报提醒：你已连续 ${steps} 步没有留下文字。`
-    + '请先用一两句用户可见文字说清已确认的发现或实际进展，以及接下来如何推进；若尚无新结果，只说明真实的待核验事项，不编造成果。'
-    + '把文字放在下一次工具调用之前，并继续执行；后续遇到新的有效发现、行动转换、验证结果或阻塞时主动沟通，无需等待提醒。'
-    + '这不改变用户确认、安全规则、任务要求或语言偏好。'
+export function nudgeText(steps, unanswered = 1) {
+  const lead = steps === 0
+    ? "过程汇报提醒：刚才有正文的工具批次已经返回，距上次汇报已过较长时间。"
+    : `过程汇报提醒：你已连续 ${steps} 步没有留下文字。`
+  const recovery = unanswered > 1
+    ? "此前已有提醒但仍未见正文。下一条助手消息先写可见 text，再调工具；不要把 reasoning、工具描述或参数当成汇报。"
+    : "请先用一两句用户可见文字说清已确认的发现或实际进展，以及接下来如何推进；"
+  return lead + recovery
+    + "例如说明：验证确认了什么、剩余哪个具体问题，或结果尚待确认；不编造成果、不重复上次汇报。"
+    + "把文字放在下一次工具调用之前，并继续执行；后续遇到新的有效发现、行动转换、验证结果或阻塞时主动沟通，无需等待提醒。"
+    + "用户明确只要最终结果时不要额外输出。这不改变用户确认、安全规则、任务要求或语言偏好。"
 }
 
-export function noticeMessage(steps) {
+export function noticeMessage(steps, unanswered = 1) {
   return {
     id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text: nudgeText(steps) }],
-    source: Object.freeze({ kind: SECTION_NAME, form: 'notice', summary: '过程汇报提醒' }),
+    role: "user",
+    content: [{ type: "text", text: nudgeText(steps, unanswered) }],
+    source: Object.freeze({ kind: SECTION_NAME, form: "notice", summary: "过程汇报提醒" }),
   }
 }
 
@@ -815,7 +908,7 @@ export function apply(ctx) {
       const counter = counterOf(session)
       const steps = takeReminder(counter, config)
       if (steps === null) return downstream
-      return { ...downstream, additionalContexts: [noticeMessage(steps), ...(downstream?.additionalContexts ?? [])] }
+      return { ...downstream, additionalContexts: [noticeMessage(steps, counter.unansweredReminders), ...(downstream?.additionalContexts ?? [])] }
     } catch (error) {
       console.warn('[narration-policy] post-execute failed:', error)
       return downstream
@@ -840,7 +933,7 @@ export function apply(ctx) {
       const steps = takeReminder(counter, config)
       if (steps === null) return decision
       const messages = Array.isArray(decision.messages) ? decision.messages : []
-      return { ...decision, messages: [...messages, noticeMessage(steps)] }
+      return { ...decision, messages: [...messages, noticeMessage(steps, counter.unansweredReminders)] }
     } catch (error) {
       console.warn('[narration-policy] pre-step failed:', error)
       return decision

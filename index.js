@@ -29,25 +29,32 @@ const COMPACTION_ID_LIMIT = 64
 
 export const NARRATION_TEXT = `## 过程汇报（Preamble）
 
-### 按里程碑说人话
+### 按里程碑说人话，主动沟通
 
-- 只在有意义的节点用一两句说明：开始新方向、从阅读/排查转到改代码、遇到错误或卡住、完成一个阶段。
-- 说明和这次工具调用写在同一条消息里；进入下一阶段时，再补一句看到了什么、接着怎么办。
-- 连续重复的读取、搜索、核对不必逐步解说。不要攒到最后统一汇总。
-- 不写「现在我来看看」「让我检查一下」这类空话，也不为还没做的事提前汇报。不寒暄、不复述这段对话本身。
-- 过程汇报规则不覆盖用户确认、安全规则、明确的任务要求和用户的语言偏好。需要授权或确认时，仍按原规则询问。
-- 这条贯穿整个会话：长对话、上下文被压缩之后、连续多步操作时同样适用。
+你在和用户一起做事，不是静默后台任务。过程叙述是正常工作的组成部分，不是等系统提醒才汇报。
+
+- 开工：需要多个步骤的任务，第一次调工具前先用一句具体的话交代从哪里着手。简单问答直接回答；用户明确只要最终结果时尊重其要求。
+- 发现：每当读到影响任务的有效发现、排除一种可能、定位原因或确认关键差异，就主动告诉用户已确认什么、接下来如何推进；即使整个阶段尚未完成也可以说。
+- 行动：从排查转入修改、改变方案、开始较长构建或验证时，用一两句说明将做什么以及相关理由。
+- 验证：拿到实际结果就同步，比如已通过哪些检查、还有什么未验证。遇到阻塞、失败或需要用户决策时及时说明影响，不把猜测说成成功。
+- 持续执行：长任务经过多个工具批次时，不要攒到最后。若暂时没有新结论，只说明真实的已知进展或待核验事项；连续重复的读取和搜索无需逐步解说。
+- 将简短的用户可见文字放在下一次工具调用之前，和工具调用写在同一条消息里，随后继续做事，不因汇报而停下来等待用户。
+- 自然、具体、简短，不写「现在我来看看」这类空话，不复述工具参数或披露隐藏推理，不编造成果，不重复上次汇报。
+- 过程汇报规则不覆盖用户确认、安全规则、明确的任务要求和用户的语言偏好。需要授权时仍先询问。
 
 ### 压缩后重新对一遍
 
-- 如果对话里出现「This is an automatically generated checkpoint」或「compacted-summary」这类标记，说明前面一段历史刚被压缩成摘要。看到它后，下一条消息先说明接下来要做什么，再调工具。`
+- 看到真实的自动 checkpoint 或 compacted-summary 后，依据摘要简短说明已确认的进展和接续动作，再调工具；继续主动报告新发现。`
 
 export const DEFAULTS = {
   // 连续多少步「没有正文、只有思考或工具调用」后提醒一次（一步 = 一条 assistant 消息）
   reasoningSteps: 4,
-  // 同一个回合里最多提醒几次。默认 3，便于长任务在首次提醒被忽略后继续限频补提醒。
+  // 默认在滚动窗口内最多提醒 3 次；显式旧配置且未指定窗口时仍按每回合上限。
   // 设 0 表示不限制。
   maxPerTurn: 3,
+  reminderWindowMs: 300000,
+  reminderBackoffMs: 90000,
+  maxReminderBackoffMs: 180000,
   // 两次提醒之间至少隔几个回合。新回合若自身达到持续沉默阈值，不会被冷却饿死。
   minTurnsBetweenReminders: 3,
   // 距本轮开始或上次用户可见正文（取较晚者）超过该毫秒数、且至少已有 1 步沉默时，也可触发首次提醒。
@@ -128,6 +135,11 @@ export function normalizeConfig(parsed) {
   return {
     reasoningSteps: parseJsonInteger(src.reasoningSteps, DEFAULTS.reasoningSteps, 1),
     maxPerTurn: parseJsonInteger(src.maxPerTurn, DEFAULTS.maxPerTurn, 0),
+    // Existing explicit caps keep their old semantics unless the owner opts into a window.
+    reminderWindowMs: parseJsonInteger(src.reminderWindowMs,
+      Number.isInteger(src.maxPerTurn) && src.maxPerTurn >= 0 ? 0 : DEFAULTS.reminderWindowMs, 0),
+    reminderBackoffMs: parseJsonInteger(src.reminderBackoffMs, DEFAULTS.reminderBackoffMs, 0),
+    maxReminderBackoffMs: parseJsonInteger(src.maxReminderBackoffMs, DEFAULTS.maxReminderBackoffMs, 0),
     minTurnsBetweenReminders: parseJsonInteger(
       src.minTurnsBetweenReminders,
       DEFAULTS.minTurnsBetweenReminders,
@@ -231,6 +243,8 @@ function createSessionState() {
     silentSteps: 0,
     turn: undefined,
     reminders: 0,
+    reminderTimes: [],
+    unansweredReminders: 0,
     turnIndex: 0,
     lastReminderTurnIndex: null,
     lastVisibleTextAt: nowMs(),
@@ -266,6 +280,8 @@ export function inspectCounter(session) {
     silentSteps: counter.silentSteps,
     turn: counter.turn,
     reminders: counter.reminders,
+    reminderTimes: [...counter.reminderTimes],
+    unansweredReminders: counter.unansweredReminders,
     turnIndex: counter.turnIndex,
     lastReminderTurnIndex: counter.lastReminderTurnIndex,
     lastVisibleTextAt: counter.lastVisibleTextAt,
@@ -411,28 +427,55 @@ export function sessionEligible(session, config = getConfig(), workingDirectory)
   return true
 }
 
-function followUpReady(counter, config) {
+function rollingMode(config) {
+  // Never turn experimental deny mode into a recurring tool denial.
+  return config.mode === 'context' && config.reminderWindowMs > 0
+}
+
+function recentReminders(counter, config, now) {
+  if (!rollingMode(config) || config.maxPerTurn === 0) {
+    counter.reminderTimes = []
+    return 0
+  }
+  // Retain only timestamps relevant to this window. A backward clock adjustment
+  // must not release the budget early.
+  counter.reminderTimes = (counter.reminderTimes ?? []).filter(at => now - at < config.reminderWindowMs)
+  return counter.reminderTimes.length
+}
+
+function followUpReady(counter, config, now) {
   if (!counter.awaitingFollowUp) return true
   const stepsSince = counter.silentSteps - counter.silentStepsAtLastReminder
-  return stepsSince >= config.repeatAfterSteps
+  if (stepsSince >= config.repeatAfterSteps) return true
+  // A new silent step can take minutes to finish. At a *new* step boundary,
+  // allow a time-based follow-up without repeating within the same tool batch.
+  return rollingMode(config) && stepsSince > 0 && config.maxSilentMs > 0
+    && now - counter.lastReminderAt >= config.maxSilentMs
 }
 
 function reminderIntervalOpen(counter, config, now) {
-  if (!(config.minReminderIntervalMs > 0)) return true
   if (counter.lastReminderAt == null) return true
-  return now - counter.lastReminderAt >= config.minReminderIntervalMs
+  const base = rollingMode(config) ? config.reminderBackoffMs : 0
+  const ceiling = rollingMode(config) ? Math.max(base, config.maxReminderBackoffMs) : 0
+  const exponent = Math.max(0, Math.min(30, (counter.unansweredReminders ?? 0) - 1))
+  const backoff = Math.min(ceiling, base * 2 ** exponent)
+  return now - counter.lastReminderAt >= Math.max(config.minReminderIntervalMs, backoff)
 }
 
 // 共享判断：够不够格提醒。够格就记下「已发送提醒」，但不把沉默步数清零。
 // 发送提醒 ≠ 模型已经完成可见汇报。三个钩子共用这一处，先到先得。
 export function takeReminder(counter, config, now = nowMs()) {
   if (!isSilenceThresholdMet(counter, config, now)) return null
-  if (config.maxPerTurn > 0 && counter.reminders >= config.maxPerTurn) return null
+  const rolling = rollingMode(config)
+  const used = rolling ? recentReminders(counter, config, now) : counter.reminders
+  if (config.maxPerTurn > 0 && used >= config.maxPerTurn) return null
   if (!reminderIntervalOpen(counter, config, now)) return null
-  if (!followUpReady(counter, config)) return null
+  if (!followUpReady(counter, config, now)) return null
   if (!turnsGateOpen(counter, config, now)) return null
   const steps = counter.silentSteps
   counter.reminders += 1
+  if (rolling && config.maxPerTurn > 0) counter.reminderTimes.push(now)
+  counter.unansweredReminders = Math.min(32, (counter.unansweredReminders ?? 0) + 1)
   counter.lastReminderTurnIndex = counter.turnIndex
   counter.lastReminderAt = now
   counter.silentStepsAtLastReminder = counter.silentSteps
@@ -493,6 +536,7 @@ export function applyTurn(counter, turn, now = nowMs()) {
     counter.turnIndex += 1
     counter.silentSteps = 0
     counter.reminders = 0
+    counter.unansweredReminders = 0
     counter.awaitingFollowUp = false
     counter.silentStepsAtLastReminder = 0
     counter.lastAssistantMessageId = null
@@ -507,6 +551,7 @@ export function recordAssistantStep(counter, blocks, now = nowMs()) {
   if (hasText(blocks)) {
     counter.silentSteps = 0
     counter.lastVisibleTextAt = now
+    counter.unansweredReminders = 0
     counter.awaitingFollowUp = false
     counter.silentStepsAtLastReminder = 0
     return
@@ -605,7 +650,7 @@ function noteCompactionStart(counter, event) {
   counter.compactionInProgress = true
 }
 
-function resetOnCompaction(counter, event) {
+function resetOnCompaction(counter, event, config) {
   const key = compactionKeyOf(event, counter)
   const type = compactionTypeOf(event)
   if (type === 'compaction/end' || type === 'compaction/complete') {
@@ -614,7 +659,13 @@ function resetOnCompaction(counter, event) {
   if (!rememberBounded(counter.seenCompactionIds, counter.compactionIdOrder, key, COMPACTION_ID_LIMIT)) {
     return false
   }
-  resetReminderCooldown(counter)
+  if (rollingMode(config)) {
+    // Compaction can reopen the legacy turn gate but must not refill the
+    // time budget or pretend an unanswered reminder received visible text.
+    counter.lastReminderTurnIndex = null
+  } else {
+    resetReminderCooldown(counter)
+  }
   counter.activeCompactionKey = key
   return true
 }
@@ -640,7 +691,7 @@ export function handleSessionEvent(session, event, config = getConfig(), working
   if (isCompactionStart(event) && !isUserOriginEvent(event)) {
     noteCompactionStart(counter, event)
   } else if (isCompactionCompletion(event)) {
-    resetOnCompaction(counter, event)
+    resetOnCompaction(counter, event, config)
   }
 
   if (event?.type !== 'assistant/message') return
@@ -666,8 +717,8 @@ export function handleSessionEvent(session, event, config = getConfig(), working
 
 export function nudgeText(steps) {
   return `过程汇报提醒：你已连续 ${steps} 步没有留下文字。`
-    + '请在当前节点用一两句说明接下来要做什么、为什么，把说明和这次工具调用写在同一条消息里。'
-    + '之后按里程碑汇报即可：换方向、开始改代码、卡住或完成阶段时再说；连续重复的读取或搜索不必逐步解说。'
+    + '请先用一两句用户可见文字说清已确认的发现或实际进展，以及接下来如何推进；若尚无新结果，只说明真实的待核验事项，不编造成果。'
+    + '把文字放在下一次工具调用之前，并继续执行；后续遇到新的有效发现、行动转换、验证结果或阻塞时主动沟通，无需等待提醒。'
     + '这不改变用户确认、安全规则、任务要求或语言偏好。'
 }
 
@@ -704,13 +755,15 @@ export function apply(ctx) {
         const session = sessionOf(agent)
         const active = config.reminder && eligible(session, config)
         const state = session && typeof session === 'object' ? inspectCounter(session) : null
+        const rolling = rollingMode(config)
+        const recent = state?.reminderTimes.filter(at => nowMs() - at < config.reminderWindowMs).length ?? 0
         return {
           kind: 'success',
           text: [
             `narration-policy v${PACKAGE_VERSION} 已加载；静态里程碑汇报规则已注册。`,
             `当前会话动态提醒：${active ? '启用' : '关闭'}；模式：${config.mode}`,
             `当前工作目录：${workspacePathOf(session, workingDirectory()) ?? '未知'}`,
-            `阈值：${config.reasoningSteps} 步 / ${config.maxSilentMs} ms；每轮上限：${config.maxPerTurn || '不限'}`,
+            `阈值：${config.reasoningSteps} 步 / ${config.maxSilentMs} ms；${rolling ? `滚动 ${config.reminderWindowMs / 1000} 秒上限：${config.maxPerTurn || '不限'}（已用 ${recent}）` : `每轮上限：${config.maxPerTurn || '不限'}`}`,
             `本轮：连续沉默 ${state?.silentSteps ?? 0} 步，已提醒 ${state?.reminders ?? 0} 次。`,
           ].join('\n'),
         }

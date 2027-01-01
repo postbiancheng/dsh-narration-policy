@@ -30,7 +30,7 @@ for mode in native ptc; do
 - id: tool-registry-ptc
   disabled: $ptc
 EOF
-  for scenario in long visible disabled rolling proactive; do
+  for scenario in long visible disabled rolling proactive long-visible; do
     export DSH_NARRATION_CASE="$scenario"
     export DSH_NARRATION_FIXTURE_PLUGIN="$DSH_HOME/profiles/narration-smoke/node_modules/@postbiancheng/dsh-narration-policy/index.js"
     dir="$temp/work/$scenario"
@@ -44,6 +44,9 @@ EOF
     elif [[ "$scenario" = rolling ]]; then
       printf '{}' > "$DSH_HOME/narration-policy.json"
       expected=6; tools=32
+    elif [[ "$scenario" = long-visible ]]; then
+      printf '{}' > "$DSH_HOME/narration-policy.json"
+      expected=1; tools=3
     elif [[ "$scenario" = proactive ]]; then
       printf '{}' > "$DSH_HOME/narration-policy.json"
       expected=0; tools=12

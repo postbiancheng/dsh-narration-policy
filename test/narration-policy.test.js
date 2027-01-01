@@ -1045,3 +1045,140 @@ describe('DSH 0.4 compatibility', () => {
     assert.equal(command.handler({agent, rawInput: 'nope'}).kind, 'error')
   })
 })
+
+describe("1.8.1 proactive tool boundaries", () => {
+  const batch = (session, ids, turn = 1) => handleSessionEvent(session, assistantEvent(turn, [
+    {type:"text", text:"先验证实际浏览器行为。"},
+    ...ids.map(id => ({type:"tool-call", id, name:"fixture"}))
+  ]))
+  const result = (session, id, turn = 1) => handleSessionEvent(session, {
+    type:"tool/result", data:{turn, message:{toolCallId:id}}
+  })
+  const approval = (session, type, id) => handleSessionEvent(session, {type:"approval/"+type,data:{id}})
+
+  it("recovers once at the next step after a long batch that had a preamble", async () => {
+    const ctx = createCtx(); apply(ctx)
+    const session = createSession()
+    batch(session, ["long"])
+    now += 120000
+    const pre = () => ctx.hooks["agent/pre-step"]({agent:{session},turn:1},async()=>({kind:"enter",messages:[]}))
+    assert.deepEqual((await pre()).messages, [], "no finished tool, no reminder")
+    result(session, "long")
+    assert.equal(inspectCounter(session).silentSteps, 0)
+    const notice = (await pre()).messages
+    assert.equal(notice.length, 1)
+    assert.match(notice[0].content[0].text,/工具批次已经返回/)
+    assert.deepEqual((await pre()).messages, [])
+    assert.equal(inspectCounter(session).reminders, 1)
+  })
+
+  it("does not remind on short completed batches, including repeated callbacks", () => {
+    const session=createSession()
+    batch(session,["short"])
+    now+=1000
+    result(session,"short")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    result(session,"short")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    now+=120000
+    assert.equal(takeReminder(counterOf(session),getConfig()),null, "a short result must not become long just because the next boundary is delayed")
+  })
+
+  it("waits for all IDs and ignores unmatched or stale results", () => {
+    const session=createSession()
+    batch(session,["a","b"])
+    now+=120000
+    result(session,"unknown"); result(session,"b",0); result(session,"a"); result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    result(session,"b")
+    assert.equal(takeReminder(counterOf(session),getConfig()),0)
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+  })
+
+  it("falls back safely for missing or duplicated call IDs", () => {
+    const session=createSession()
+    for(const ids of [["a",undefined],["a","a"]]){
+      batch(session,ids);now+=120000;result(session,"a")
+      assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    }
+  })
+
+  it("never counts approval waits as a long completed batch", () => {
+    const session=createSession()
+    batch(session,["a"])
+    now+=1000; approval(session,"asked","p")
+    now+=3600000; approval(session,"decided","p")
+    now+=1000; result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    assert.equal(inspectCounter(session).approvalWaitMs,3600000)
+  })
+
+  it("subtracts overlapping approval once and preserves actual work elapsed", () => {
+    const session=createSession()
+    batch(session,["a","b"])
+    now+=60000; approval(session,"asked","p")
+    now+=15000; approval(session,"asked","p"); approval(session,"asked","q")
+    now+=15000; approval(session,"decided","p")
+    now+=30000; result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    approval(session,"decided","q")
+    assert.equal(inspectCounter(session).approvalWaitMs,60000)
+    now+=30000; result(session,"b")
+    assert.equal(takeReminder(counterOf(session),getConfig()),0)
+  })
+
+  it("ignores late completions after ending or changing turns", () => {
+    const session=createSession()
+    batch(session,["a"]); now+=120000
+    handleSessionEvent(session,{type:"turn/end",data:{turn:1}})
+    result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    batch(session,["b"],2); result(session,"a",1)
+    now+=100000
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    result(session,"b",2)
+    assert.equal(takeReminder(counterOf(session),getConfig()),0)
+  })
+
+  it("shares rolling budget, interval and legacy mode behavior", () => {
+    const session=createSession()
+    writeConfig({maxPerTurn:1,reminderWindowMs:300000})
+    for(let i=0;i<4;i++) handleSessionEvent(session,assistantEvent(1,toolCallOnly()))
+    assert.equal(takeReminder(counterOf(session),getConfig()),4)
+    batch(session,["a"]);now+=120000;result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    now+=180000
+    assert.equal(takeReminder(counterOf(session),getConfig()),0)
+    writeConfig({maxPerTurn:3})
+    batch(session,["b"]);now+=120000;result(session,"b")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+    writeConfig({mode:"deny",reminderWindowMs:300000})
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+  })
+
+  it("does not trigger a completed-batch recovery when time triggering is disabled", () => {
+    const session=createSession()
+    writeConfig({maxSilentMs:0})
+    batch(session,["a"]);now+=120000;result(session,"a")
+    assert.equal(takeReminder(counterOf(session),getConfig()),null)
+  })
+
+  it("uses a different recovery instruction if a model ignores the first reminder", async () => {
+    const ctx=createCtx();apply(ctx)
+    const session=createSession()
+    const pre=()=>ctx.hooks["agent/pre-step"]({agent:{session},turn:1},async()=>({kind:"enter",messages:[]}))
+    for(let i=0;i<4;i++) handleSessionEvent(session,assistantEvent(1,toolCallOnly()))
+    assert.match((await pre()).messages[0].content[0].text,/已确认的发现或实际进展/)
+    now+=90000
+    for(let i=0;i<4;i++) handleSessionEvent(session,assistantEvent(1,toolCallOnly()))
+    const recovery=(await pre()).messages[0].content[0].text
+    assert.match(recovery,/此前已有提醒但仍未见正文/)
+    assert.match(recovery,/下一条助手消息先写可见 text/)
+    assert.match(recovery,/只要最终结果时不要额外输出/)
+    assert.equal(inspectCounter(session).reminders,2)
+    batch(session,["a"])
+    assert.equal(inspectCounter(session).unansweredReminders,0)
+    assert.match(NARRATION_TEXT,/长工具/)
+    assert.match(NARRATION_TEXT,/即使都是短工具/)
+  })
+})

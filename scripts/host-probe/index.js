@@ -7,7 +7,7 @@ export const inject = ['llm','agents','commands','workingDirectory']
 const provider = 'narration-fixture'
 const ptc = process.env.DSH_NARRATION_PTC === '1'
 const scenario = process.env.DSH_NARRATION_CASE
-const fixtureClock = scenario === 'rolling'
+const fixtureClock = ['rolling','long-visible'].includes(scenario)
   ? (await import(pathToFileURL(process.env.DSH_NARRATION_FIXTURE_PLUGIN).href)).setClock
   : null
 const ensure = (value, message) => { if (!value) throw Error(message) }
@@ -81,6 +81,12 @@ export function apply(ctx) {
         if(n<=32){ yield* call(); return }
         ensure(n===33,'unexpected rolling step');yield* text('rolling OK');return
       }
+      if (scenario === "long-visible") {
+        ensure(nudges === (n >= 3 ? 1 : 0), "long visible boundary reminder count at step "+n+": "+nudges)
+        if (n >= 3) ensure(texts.some(t=>t.includes("工具批次已经返回")), "missing completed-batch recovery")
+        if(n<=3){yield* call("先验证当前工具返回结果。");return}
+        ensure(n===4,"unexpected long-visible step");yield* text("long-visible OK");return
+      }
       if (scenario === 'proactive') {
         ensure(nudges===0, 'proactive narration should not consume reminder quota')
         const progress = {1:'先检查入口与现有实现。',4:'发现触发路径不同，接下来核对状态。',7:'已定位状态差异，改用通用规则。',10:'定向验证完成，继续回归。'}
@@ -107,6 +113,9 @@ export function apply(ctx) {
         console.error('FIXTURE_VISIBLE_PROGRESS')
       }
     }
+    // Advance virtual time during the second actual tool call, then the
+    // next real pre-step must recover the long text-bearing batch.
+    if (scenario === "long-visible" && event.type === "tool/call" && n === 2) fakeTime += 120000
     if(event.type==='user/message' && event.data?.source?.kind==='narration-policy') {
       notices++
       ensure(event.data.source.form==='notice','reminder must retain producer source and notice form')

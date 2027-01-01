@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import {
   DEFAULTS,
   NARRATION_TEXT,
+  nudgeText,
   apply,
   applyTurn,
   counterOf,
@@ -313,7 +314,8 @@ describe('cooldown and compaction reset', () => {
     assert.equal(isCompactionSignal({ type: 'compaction/end', data: { turn: 1 } }), true)
   })
 
-  it('resets a compaction lifecycle only once and ignores duplicate IDs', () => {
+  it('resets a legacy compaction lifecycle only once and ignores duplicate IDs', () => {
+    writeConfig({ maxPerTurn: 3 })
     const session = createSession()
     const counter = counterOf(session)
     counter.lastReminderTurnIndex = 3
@@ -742,6 +744,115 @@ describe('long-task silence and follow-up reminders', () => {
   })
 })
 
+describe('1.8 rolling reminder budget and adaptive backoff', () => {
+  const add = (session, n, turn = 1) => {
+    for (let i = 0; i < n; i++) handleSessionEvent(session, assistantEvent(turn, toolCallOnly()))
+  }
+
+  it('continues reminding across a 24-minute active silent turn without flooding', () => {
+    const session = createSession()
+    const config = getConfig()
+    const times = []
+    for (let i = 0; i < 144; i++) {
+      add(session, 1)
+      if (takeReminder(counterOf(session), config) !== null) times.push(now)
+      now += 10000
+    }
+    assert.ok(times.length > 8, 'must not stop after three reminders')
+    for (let i = 1; i < times.length; i++) {
+      assert.ok(times[i] - times[i - 1] >= 90000)
+      assert.ok(times[i] - times[i - 1] <= 190000)
+      assert.ok(times.filter(t => t <= times[i] && times[i] - t < 300000).length <= 3)
+    }
+    assert.ok(now - times.at(-1) < 190000)
+  })
+
+  it('backs off after ignored reminders, then resets on actual visible text', () => {
+    writeConfig({ reminderWindowMs: 180000, reminderBackoffMs: 30000, maxReminderBackoffMs: 120000 })
+    const session = createSession()
+    const config = getConfig()
+    const initial = now
+    add(session, 4)
+    assert.equal(takeReminder(counterOf(session), config), 4)
+    now += 29000; add(session, 4)
+    assert.equal(takeReminder(counterOf(session), config), null)
+    now += 1000
+    assert.equal(takeReminder(counterOf(session), config), 8)
+    now += 59000; add(session, 4)
+    assert.equal(takeReminder(counterOf(session), config), null)
+    now += 1000
+    assert.equal(takeReminder(counterOf(session), config), 12)
+    handleSessionEvent(session, assistantEvent(1, textBearing()))
+    assert.equal(inspectCounter(session).unansweredReminders, 0)
+    add(session, 4)
+    now = initial + 179999
+    assert.equal(takeReminder(counterOf(session), config), null, 'visible text must not refill rolling budget')
+    now += 1
+    assert.equal(takeReminder(counterOf(session), config), 4)
+  })
+
+  it('keeps rolling quota and pending silence across compaction and new turns', () => {
+    writeConfig({ reminderWindowMs: 180000, reminderBackoffMs: 30000, maxReminderBackoffMs: 120000 })
+    const session = createSession()
+    const config = getConfig()
+    add(session, 4); assert.equal(takeReminder(counterOf(session), config), 4)
+    now += 30000; add(session, 4); assert.equal(takeReminder(counterOf(session), config), 8)
+    now += 60000; add(session, 4); assert.equal(takeReminder(counterOf(session), config), 12)
+    handleSessionEvent(session, { type: 'compaction/start', data: { id: 'rolling' } })
+    handleSessionEvent(session, { type: 'compaction/end', data: { id: 'rolling' } })
+    assert.equal(inspectCounter(session).unansweredReminders, 3)
+    assert.equal(inspectCounter(session).awaitingFollowUp, true)
+    add(session, 4); assert.equal(takeReminder(counterOf(session), config), null)
+    now += 50000; add(session, 8, 2)
+    assert.equal(takeReminder(counterOf(session), config), null)
+    now += 40000
+    assert.equal(takeReminder(counterOf(session), config), 8)
+  })
+
+  it('never repeats within the same long tool step, but checks at the next actual silent step', () => {
+    const session = createSession()
+    const config = getConfig()
+    add(session, 4); assert.equal(takeReminder(counterOf(session), config), 4)
+    now += 120000
+    assert.equal(takeReminder(counterOf(session), config), null, 'same step, no extra notice')
+    add(session, 1)
+    assert.equal(takeReminder(counterOf(session), config), 5)
+    assert.equal(takeReminder(counterOf(session), config), null)
+  })
+
+  it('preserves explicit legacy caps and only enables configured windows for context mode', () => {
+    assert.equal(getConfig().reminderWindowMs, 300000)
+    writeConfig({ maxPerTurn: 2 })
+    assert.equal(getConfig().reminderWindowMs, 0)
+    writeConfig({ maxPerTurn: 2, reminderWindowMs: 180000 })
+    assert.equal(getConfig().reminderWindowMs, 180000)
+    writeConfig({ mode: 'deny', maxPerTurn: 1, reminderWindowMs: 180000 })
+    const session = createSession()
+    add(session, 4); assert.equal(takeReminder(counterOf(session), getConfig()), 4)
+    now += 300000; add(session, 4)
+    assert.equal(takeReminder(counterOf(session), getConfig()), null)
+  })
+
+  it('does not turn paused time or repeated boundaries into unsolicited progress', () => {
+    const session = createSession()
+    const config = getConfig()
+    handleSessionEvent(session, assistantEvent(1, textBearing()))
+    now += 3600000
+    handleSessionEvent(session, {type: 'turn/start', data: {turn: 2}})
+    assert.equal(takeReminder(counterOf(session), config), null)
+    add(session, 1, 2)
+    assert.equal(takeReminder(counterOf(session), config), null)
+  })
+
+  it('normalizes malformed configuration without enabling aggressive repeats', () => {
+    writeConfig({ reminderWindowMs: -1, reminderBackoffMs: '0', maxReminderBackoffMs: null })
+    const config = getConfig()
+    assert.equal(config.reminderWindowMs, 300000)
+    assert.equal(config.reminderBackoffMs, 90000)
+    assert.equal(config.maxReminderBackoffMs, 180000)
+  })
+})
+
 describe('defaults, prompt, and config', () => {
   it('defaults reasoningSteps to 4 and keeps the config key backward compatible', () => {
     writeConfig({})
@@ -810,6 +921,35 @@ describe('defaults, prompt, and config', () => {
     assert.match(NARRATION_TEXT, /安全规则/)
     assert.match(NARRATION_TEXT, /语言偏好/)
     assert.ok(NARRATION_TEXT.length < 900)
+    assert.match(NARRATION_TEXT, /第一次调工具前/)
+    assert.match(NARRATION_TEXT, /有效发现/)
+    assert.match(NARRATION_TEXT, /整个阶段尚未完成/)
+    assert.match(NARRATION_TEXT, /验证/)
+    assert.match(NARRATION_TEXT, /只要最终结果/)
+    assert.match(NARRATION_TEXT, /不因汇报而停下来等待用户/)
+    assert.match(NARRATION_TEXT, /不是等系统提醒/)
+  })
+
+  it('uses dynamic reminders as evidence-based recovery, not periodic task narration', () => {
+    const text = nudgeText(7)
+    assert.match(text, /连续 7 步/)
+    assert.match(text, /已确认的发现或实际进展/)
+    assert.match(text, /不编造成果/)
+    assert.match(text, /主动沟通，无需等待提醒/)
+    assert.match(text, /用户确认、安全规则/)
+  })
+
+  it('does not consume the rolling reminder budget on a responsive proactive turn', () => {
+    const session = createSession()
+    const config = getConfig()
+    for (let i = 0; i < 36; i++) {
+      now += 20000
+      const blocks = i % 3 === 0 ? textBearing() : toolCallOnly()
+      handleSessionEvent(session, assistantEvent(1, blocks, 'proactive-' + i))
+      assert.equal(takeReminder(counterOf(session), config), null)
+    }
+    assert.equal(inspectCounter(session).reminders, 0)
+
   })
 
   it('registers a constant system prompt section', () => {

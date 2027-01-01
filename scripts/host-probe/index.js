@@ -7,6 +7,9 @@ export const inject = ['llm','agents','commands','workingDirectory']
 const provider = 'narration-fixture'
 const ptc = process.env.DSH_NARRATION_PTC === '1'
 const scenario = process.env.DSH_NARRATION_CASE
+const fixtureClock = scenario === 'rolling'
+  ? (await import(pathToFileURL(process.env.DSH_NARRATION_FIXTURE_PLUGIN).href)).setClock
+  : null
 const ensure = (value, message) => { if (!value) throw Error(message) }
 
 function* text(text) {
@@ -38,13 +41,16 @@ function* call(preamble) {
 export function apply(ctx) {
   let n = 0
   let notices = 0
+  let fakeTime = 1700000000000
+  if (fixtureClock) fixtureClock(() => fakeTime)
   class Adapter extends LlmAdapter {
     async *stream(opts) {
       if (opts.purpose) { yield* text('fixture'); return }
       n++
+      if (fixtureClock) fakeTime += 30000
       const messages = opts.messages ?? []
       const texts = messages.flatMap(m => Array.isArray(m.content) ? m.content.filter(b=>b.type==='text').map(b=>b.text) : [])
-      const policy = texts.some(t => t.includes('按里程碑说人话'))
+      const policy = texts.some(t => t.includes('按里程碑说人话') && t.includes('有效发现') && t.includes('不是等系统提醒'))
       const nudges = texts.filter(t => t.startsWith('过程汇报提醒：')).length
       console.error('FIXTURE_STEP', n, 'policy='+policy, 'nudges='+nudges)
       ensure(policy,'missing static prompt')
@@ -69,6 +75,18 @@ export function apply(ctx) {
         if(n<=16){ yield* call(); return }
         ensure(n===17,'unexpected long step');yield* text('long OK');return
       }
+      if (scenario === 'rolling') {
+        const expected = [3, 6, 12, 18, 24, 30].filter(step => step < n).length
+        ensure(nudges===expected, 'unexpected rolling reminder count at step '+n+': '+nudges+' expected '+expected)
+        if(n<=32){ yield* call(); return }
+        ensure(n===33,'unexpected rolling step');yield* text('rolling OK');return
+      }
+      if (scenario === 'proactive') {
+        ensure(nudges===0, 'proactive narration should not consume reminder quota')
+        const progress = {1:'先检查入口与现有实现。',4:'发现触发路径不同，接下来核对状态。',7:'已定位状态差异，改用通用规则。',10:'定向验证完成，继续回归。'}
+        if(n<=12){ yield* call(progress[n]); return }
+        ensure(n===13,'unexpected proactive step');yield* text('proactive OK');return
+      }
       if (scenario === 'visible') {
         // Three silent steps, a visible progress update, then four silent steps.
         ensure(nudges===(n<9?0:1), 'visible update did not reset silence at '+n)
@@ -80,6 +98,15 @@ export function apply(ctx) {
   }
   ctx.llm.registerAdapter([provider], new Adapter())
   ctx.on('session/event', (_session,event)=>{
+    if (scenario === 'proactive' && event.type === 'assistant/message') {
+      const blocks = event.data?.message?.content ?? []
+      const textIndex = blocks.findIndex(b => b.type === 'text' && b.text?.trim())
+      const toolIndex = blocks.findIndex(b => b.type === 'tool-call')
+      if (textIndex >= 0 && toolIndex >= 0) {
+        ensure(textIndex < toolIndex, 'visible progress must precede tool execution')
+        console.error('FIXTURE_VISIBLE_PROGRESS')
+      }
+    }
     if(event.type==='user/message' && event.data?.source?.kind==='narration-policy') {
       notices++
       ensure(event.data.source.form==='notice','reminder must retain producer source and notice form')
